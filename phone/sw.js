@@ -17,7 +17,7 @@
  * cache-first, so a changed `app.js` is invisible until the cache name changes and the
  * old caches are deleted on activate.
  */
-const CACHE = 'dsh-ra-phone-v2';
+const CACHE = 'dsh-ra-phone-v3';
 const SHELL = ['./', './index.html', './app.js', './crypto.js', './urls.js', './manifest.webmanifest', './icon.svg'];
 /** Where a notification goes when the payload does not say. */
 const DEFAULT_URL = './';

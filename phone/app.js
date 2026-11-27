@@ -36,6 +36,10 @@ const el = {
   liveDot: document.getElementById('live-dot'),
   inbox: document.getElementById('questions'),
   empty: document.getElementById('empty'),
+  notifySection: document.getElementById('notify-section'),
+  notifyHint: document.getElementById('notify-hint'),
+  notifyOutcome: document.getElementById('notify-outcome'),
+  enableNotifications: document.getElementById('enable-notifications'),
 };
 
 /**
@@ -575,9 +579,52 @@ function adoptPairing(value) {
   });
   // Notifications are a bonus, never a precondition: a browser without push, a denied
   // permission, or a flaky service worker must not stop the approver from working.
-  void subscribeToPush(value).catch((error) => {
-    console.warn('Push notifications unavailable (the approver still works while open):', error);
-  });
+  void setupNotifications(value);
+}
+
+/**
+ * Decide what to say about notifications, and only subscribe silently when the
+ * permission already exists.
+ *
+ * The prompt cannot be raised from here: Chrome and Safari both require a user gesture,
+ * and a page that has simply loaded has not had one. Asking without a gesture is refused
+ * outright, which is why re-opening an already-paired approver used to leave push
+ * silently off. Instead, offer a button and let the tap do it.
+ *
+ * @param {Pairing} p
+ * @returns {Promise<void>}
+ */
+async function setupNotifications(p) {
+  const section = el.notifySection;
+  if (!section) return;
+  if (!('Notification' in globalThis) || !('PushManager' in globalThis) || typeof p.vapidPublicKey !== 'string') {
+    section.hidden = true;
+    return;
+  }
+
+  if (Notification.permission === 'denied') {
+    section.hidden = false;
+    el.enableNotifications.hidden = true;
+    el.notifyHint.textContent = 'Notifications are blocked for this app. Allow them in the browser site settings, then reload.';
+    return;
+  }
+
+  if (Notification.permission === 'granted') {
+    try {
+      await subscribeToPush(p);
+      section.hidden = true;
+      return;
+    } catch (error) {
+      section.hidden = false;
+      el.enableNotifications.hidden = true;
+      el.notifyOutcome.className = 'outcome error';
+      el.notifyOutcome.textContent = `Could not enable notifications: ${error.message}`;
+      return;
+    }
+  }
+
+  section.hidden = false;
+  el.enableNotifications.hidden = false;
 }
 
 /**
@@ -617,6 +664,31 @@ el.form.addEventListener('submit', (event) => {
     return;
   }
   adoptPairing(candidate);
+});
+
+el.enableNotifications?.addEventListener('click', () => {
+  const p = pairing;
+  if (!p) return;
+  el.enableNotifications.disabled = true;
+  void (async () => {
+    try {
+      const permission = await Notification.requestPermission();
+      if (permission !== 'granted') {
+        el.notifyOutcome.className = 'outcome error';
+        el.notifyOutcome.textContent = permission === 'denied'
+          ? 'Notifications are blocked for this app. Allow them in the browser site settings.'
+          : 'Notifications were not enabled.';
+        el.enableNotifications.disabled = false;
+        return;
+      }
+      await subscribeToPush(p);
+      el.notifySection.hidden = true;
+    } catch (error) {
+      el.notifyOutcome.className = 'outcome error';
+      el.notifyOutcome.textContent = `Could not enable notifications: ${error.message}`;
+      el.enableNotifications.disabled = false;
+    }
+  })();
 });
 
 el.forget.addEventListener('click', () => {
