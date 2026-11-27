@@ -11,8 +11,17 @@
  * signed and bound to the exact `requestId` before it is sent back.
  */
 
-import { openQuestion, signEnvelope, topicFor } from './crypto.js';
-import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js';
+import { openQuestion, signEnvelope, topicFor } from './crypto.js?v=4';
+import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js?v=4';
+
+/**
+ * The build this page is running, shown in the footer.
+ *
+ * The service worker is cache-first, so an installed copy can keep serving an old
+ * shell long after a new one is deployed, with no visible difference. A stamp turns
+ * "is my phone running the new code?" into a screenshot instead of a guess.
+ */
+const BUILD = 'v4';
 
 /** Where the out-of-band pairing payload is kept on this phone. */
 const STORAGE_KEY = 'dsh-ra-pairing-v1';
@@ -597,8 +606,19 @@ function adoptPairing(value) {
 async function setupNotifications(p) {
   const section = el.notifySection;
   if (!section) return;
-  if (!('Notification' in globalThis) || !('PushManager' in globalThis) || typeof p.vapidPublicKey !== 'string') {
-    section.hidden = true;
+
+  // Say why, on the page. A hidden section is indistinguishable from a stale build,
+  // which is exactly how this cost three rounds of guessing.
+  if (!('Notification' in globalThis) || !('PushManager' in globalThis)) {
+    showNotifyProblem('This browser has no Web Push support.');
+    return;
+  }
+  if (!('serviceWorker' in navigator)) {
+    showNotifyProblem('This browser has no service worker support.');
+    return;
+  }
+  if (typeof p.vapidPublicKey !== 'string') {
+    showNotifyProblem('This pairing has no push key. Open the pairing link from the host again to add it.');
     return;
   }
 
@@ -615,16 +635,24 @@ async function setupNotifications(p) {
       section.hidden = true;
       return;
     } catch (error) {
-      section.hidden = false;
-      el.enableNotifications.hidden = true;
-      el.notifyOutcome.className = 'outcome error';
-      el.notifyOutcome.textContent = `Could not enable notifications: ${error.message}`;
+      showNotifyProblem(`Could not enable notifications: ${error.message}`);
       return;
     }
   }
 
   section.hidden = false;
   el.enableNotifications.hidden = false;
+}
+
+/**
+ * Put a reason on the page instead of hiding it silently.
+ * @param {string} message
+ */
+function showNotifyProblem(message) {
+  el.notifySection.hidden = false;
+  el.enableNotifications.hidden = true;
+  el.notifyOutcome.className = 'outcome error';
+  el.notifyOutcome.textContent = message;
 }
 
 /**
@@ -711,6 +739,9 @@ if (stored) {
 } else {
   setStatus('Not paired. Paste the host pairing payload (or its link), or enter the details.');
 }
+
+const buildLabel = document.getElementById('build');
+if (buildLabel) buildLabel.textContent = `build ${BUILD}`;
 
 // Cache the shell so the PWA opens without a network round-trip. Registration
 // failures (e.g. plain http on the LAN) are harmless: the page still works.

@@ -252,12 +252,13 @@ test('the phone shell is self-contained and wired to the crypto module', async (
   const icon = await readFile(phoneFile('icon.svg'), 'utf8');
 
   // No third-party code: the PWA is installable/offline and touches no CDN.
-  assert.match(html, /<script type="module" src="\.\/app\.js"><\/script>/);
+  // The `?v=` query is what lets a stale service worker miss its own cache.
+  assert.match(html, /<script type="module" src="\.\/app\.js(\?v=\d+)?"><\/script>/);
   assert.match(html, /rel="manifest" href="\.\/manifest\.webmanifest"/);
   assert.ok(!/<script[^>]+src="https?:/i.test(html), 'the shell must not load a remote script');
   assert.ok(!/<link[^>]+href="https?:/i.test(html), 'the shell must not load a remote stylesheet/font');
-  assert.match(app, /from '\.\/crypto\.js'/, 'app.js must import the phone crypto module');
-  assert.match(app, /from '\.\/urls\.js'/, 'app.js must import the DOM-free URL helpers');
+  assert.match(app, /from '\.\/crypto\.js(\?v=\d+)?'/, 'app.js must import the phone crypto module');
+  assert.match(app, /from '\.\/urls\.js(\?v=\d+)?'/, 'app.js must import the DOM-free URL helpers');
   assert.match(app, /new EventSource\(questionStreamUrl\(/, 'the EventSource URL must come from questionStreamUrl()');
   assert.match(app, /fetch\(decisionPublishUrl\(/, 'the decision POST URL must come from decisionPublishUrl()');
   assert.match(sw, /\.\/app\.js/);
