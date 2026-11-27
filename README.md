@@ -90,22 +90,32 @@ back.
 
 ## How you get notified
 
-The PWA itself has no background push. A live escalation appears in the page while it
-is open, and when the page opens it re-reads the last couple of minutes of cached
-questions from its topic, so a request raised just before you picked up the phone can
-still be answered. The host seals its own deadline into every question, so once that
-deadline passes the card is shown as **Expired** and cannot be approved.
+The approver raises its own notification through **Web Push**, so it reaches a locked
+phone with no second app installed. The tool name and the agent's reason are in the
+notification, encrypted end to end to that device's push keys — the push service carries
+the message but cannot read it.
 
-The real alert is the [ntfy mobile app](https://ntfy.sh) on a second, contentless ping
-topic:
+Notification permission has to be granted once, from the page: open the approver and tap
+**Turn on notifications** in the **Notifications** section. The prompt cannot be raised
+on page load, because browsers only allow it from a user gesture. Once granted, the page
+republishes its subscription on every load, which is what heals a stale endpoint after a
+reinstall or a cleared-data event.
 
-1. Install ntfy on the phone (Android / iOS).
-2. Subscribe to the ping topic printed by `npm run pair`.
-3. When an escalation arrives, the host publishes a generic "approval requested" wake
-   ping; tap the notification to open the approver page.
+If the page cannot offer notifications it says why instead of hiding the section: a
+pairing minted before push existed has no push key, an installed copy may be running an
+old build (the footer shows `build vN`), or the browser may have blocked the permission.
 
-The ping carries no tool name and no justification; the question is opened only on the
-paired page.
+Two other paths still matter:
+
+- **The page itself** re-reads the last two minutes of its question topic on open, so a
+  request raised while it was closed is still visible.
+- **The ntfy mobile app** on the contentless ping topic is optional. It carries no tool
+  name and no justification, and exists as a fallback for when Web Push cannot reach the
+  device. It is on by default; set `ping: false` in the plugin config to leave only the
+  approver's own notification.
+
+Questions expire on the host's own deadline, sealed into the question, so a card older
+than the configured `timeoutMs` is shown as **Expired** and offers no buttons.
 
 ## Testing
 

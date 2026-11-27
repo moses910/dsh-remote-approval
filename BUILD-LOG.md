@@ -317,3 +317,53 @@ for when DSH routing, rather than the device, is in question.
 - Arm/disarm needs a profile edit + reload; there is no runtime switch (recorded in
   SPEC's follow-ups).
 - The physical phone tap is the one layer no script can claim.
+
+---
+
+## T8 — Web Push: the approver notifies its own device (build log)
+
+Status: **complete and witnessed on the phone.** A live `danger-full-access` escalation
+produced two notifications on a locked Android device: one from DSH Approval reading
+`fs.write — write the…`, and one from ntfy.
+
+### What was built
+
+- **`src/webpush.js`** — VAPID (ES256 JWT) and RFC 8291 `aes128gcm` encryption on
+  `node:crypto`, no dependency. Verified byte-for-byte against RFC 8291 §5.
+- **Alert plane split** — `publish()` posts the sealed wire; `notify(deviceId, question)`
+  announces it (ntfy ping and/or Web Push). A test pins that `publish()` alone notifies
+  nothing, so delivery keeps deciding what is announced.
+- **Fourth topic `topicFor('s')`** — the page posts its subscription, the host stores it
+  per device, a `410` forgets a dead endpoint, malformed messages are ignored.
+- **`phone/sw.js`** — `push` → `showNotification` (tool + reason, one notification per
+  request id), `notificationclick` → focus or open the approver.
+- **`phone/app.js`** — a **Turn on notifications** button, because the permission prompt
+  cannot be raised from page load; silent subscribe when permission already exists.
+- **`scripts/pair.mjs`** — mints and reuses the VAPID pair, puts the public key in the
+  pairing link, prints the private key for the profile patch.
+
+### Three bugs the round trip exposed
+
+1. **The AAD was wrong.** Encrypting with the header as AAD produced a body that matched
+   the RFC's ciphertext but not its tag; GCM ciphertext is independent of AAD, so that
+   signature localised it. The scheme uses an empty AAD — tamper resistance comes from
+   the salt and ephemeral key being HKDF inputs.
+2. **The pairing link dropped the push key.** `pairingFromLocation()` rebuilt the object
+   field by field and lost `vapidPublicKey`, so the link could never enable notifications
+   while pasting the same JSON worked. It now spreads the parsed payload.
+3. **The phone rejected its own subscription topic.** `phone/crypto.js` has its own
+   `topicFor()` and only the host's copy learned `'s'`, so subscribing failed after the
+   permission was already granted. Both copies are now exercised for every kind.
+
+Each of the last two was found from a single on-page message, which is why the page now
+states the reason it cannot notify (missing push key, blocked permission, no Web Push
+support, subscribe error) and stamps its build in the footer.
+
+### Still open
+
+- `ping: false` has not been set, so the phone still receives an ntfy notification as
+  well; that is one config line, and it is deliberate until push has proven itself.
+- The push subscription lives in host memory: a DSH restart loses it until the approver
+  page is opened again.
+- The ntfy channel is the only fallback if a subscription expires (cleared site data,
+  reinstalled browser); nothing currently detects that a push silently stopped arriving.
