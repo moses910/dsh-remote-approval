@@ -27,6 +27,7 @@
     "e2e": "node scripts/e2e-ntfy.mjs",
     "ui-test": "node scripts/ui-test.mjs",
     "pair": "node scripts/pair.mjs",
+    "test-question": "node scripts/test-question.mjs",
     "serve": "node scripts/serve-phone.mjs"
   },
   "devDependencies": {
