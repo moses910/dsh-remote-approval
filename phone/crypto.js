@@ -92,14 +92,15 @@ function isCanonicalBase64(value) {
  * Deterministic and secret-derived: unguessable without the pairing key, and
  * safe in an ntfy URL (`[A-Za-z0-9_-]`).
  *
- * @param {'q' | 'd' | 'p'} kind `'q'` for question push, `'d'` for decision
- *   replies, `'p'` for the host's wake ping (read by the ntfy app, not by this page)
+ * @param {'q' | 'd' | 'p' | 's'} kind `'q'` for question push, `'d'` for decision
+ *   replies, `'p'` for the host's wake ping (read by the ntfy app, not by this page),
+ *   `'s'` for this page's push subscription
  * @param {string} key the shared pairing key
  * @returns {Promise<string>}
  */
 export async function topicFor(kind, key) {
-  if (kind !== 'q' && kind !== 'd' && kind !== 'p') {
-    throw new TypeError("topicFor(kind, key): kind must be 'q', 'd' or 'p'");
+  if (kind !== 'q' && kind !== 'd' && kind !== 'p' && kind !== 's') {
+    throw new TypeError("topicFor(kind, key): kind must be 'q', 'd', 'p' or 's'");
   }
   if (typeof key !== 'string' || key.length === 0) {
     throw new TypeError('topicFor(kind, key): key must be a non-empty string');

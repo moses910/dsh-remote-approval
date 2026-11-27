@@ -17,11 +17,11 @@
  * cache-first, so a changed `app.js` is invisible until the cache name changes and the
  * old caches are deleted on activate.
  */
-const CACHE = 'dsh-ra-phone-v5';
+const CACHE = 'dsh-ra-phone-v6';
 // Versioned the same way the page references them: a cache lookup is keyed by the
 // full URL, so a bumped query is what lets a stale worker miss its own cache and
 // fetch the new module instead of serving the old one forever.
-const SHELL = ['./', './index.html', './app.js?v=5', './crypto.js?v=5', './urls.js?v=5', './manifest.webmanifest', './icon.svg'];
+const SHELL = ['./', './index.html', './app.js?v=6', './crypto.js?v=6', './urls.js?v=6', './manifest.webmanifest', './icon.svg'];
 /** Where a notification goes when the payload does not say. */
 const DEFAULT_URL = './';
 

@@ -31,7 +31,7 @@ const QUESTION = Object.freeze({
 /**
  * T5's topic formula, recomputed here with `node:crypto` as the independent
  * reference the phone implementation must match.
- * @param {'q' | 'd' | 'p'} kind
+ * @param {'q' | 'd' | 'p' | 's'} kind
  * @param {string} key
  */
 function referenceTopic(kind, key) {
@@ -43,25 +43,29 @@ function referenceTopic(kind, key) {
 // Topic derivation (shared with T5 so both ends meet on the same ntfy topic)
 // ---------------------------------------------------------------------------
 test('phone topicFor matches the T5 formula byte-for-byte', async () => {
-  for (const kind of /** @type {const} */ (['q', 'd', 'p'])) {
+  for (const kind of /** @type {const} */ (['q', 'd', 'p', 's'])) {
     assert.equal(await topicFor(kind, SHARED_KEY), referenceTopic(kind, SHARED_KEY));
   }
 
   const q = await topicFor('q', SHARED_KEY);
   const d = await topicFor('d', SHARED_KEY);
   const p = await topicFor('p', SHARED_KEY);
+  const s = await topicFor('s', SHARED_KEY);
   const otherKey = await topicFor('q', 'shared-pairing-key-2');
 
   assert.notEqual(q, d, 'questions and decisions must use different topics');
   assert.notEqual(q, p, 'the wake ping must not share the question topic');
   assert.notEqual(d, p, 'the wake ping must not share the decision topic');
+  assert.notEqual(s, q);
+  assert.notEqual(s, d);
+  assert.notEqual(s, p);
   assert.notEqual(q, otherKey, 'different pairing keys must derive different topics');
   assert.match(q, /^[A-Za-z0-9_-]+$/, 'the topic must be ntfy-safe');
   assert.ok(!q.includes(SHARED_KEY), 'the topic must not contain the pairing key');
 });
 
 test('phone topicFor equals src/carrier-ntfy.js topicFor', async () => {
-  for (const kind of /** @type {const} */ (['q', 'd', 'p'])) {
+  for (const kind of /** @type {const} */ (['q', 'd', 'p', 's'])) {
     assert.equal(await topicFor(kind, SHARED_KEY), hostTopicFor(kind, SHARED_KEY));
     assert.equal(await topicFor(kind, 'shared-pairing-key-2'), hostTopicFor(kind, 'shared-pairing-key-2'));
   }

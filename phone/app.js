@@ -11,8 +11,8 @@
  * signed and bound to the exact `requestId` before it is sent back.
  */
 
-import { openQuestion, signEnvelope, topicFor } from './crypto.js?v=5';
-import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js?v=5';
+import { openQuestion, signEnvelope, topicFor } from './crypto.js?v=6';
+import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js?v=6';
 
 /**
  * The build this page is running, shown in the footer.
@@ -21,7 +21,7 @@ import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscription
  * shell long after a new one is deployed, with no visible difference. A stamp turns
  * "is my phone running the new code?" into a screenshot instead of a guess.
  */
-const BUILD = 'v5';
+const BUILD = 'v6';
 
 /** Where the out-of-band pairing payload is kept on this phone. */
 const STORAGE_KEY = 'dsh-ra-pairing-v1';
