@@ -292,6 +292,14 @@ The dry run proves: approve -> `allowed-once`, deny -> `rejected`, silence ->
 proves: pairing from the link clears the hash, the tool and reason render, a fresh
 question is not "Expired", Approve sends a signed envelope, and the host grants it.
 
+**Physical phone, 2026-11-27.** After a DSH restart the plugin ran armed with the
+pairing from the profile patch. A real `danger-full-access` escalation (a write outside
+the workspace) reached the paired phone through ntfy.sh, the owner tapped Approve on
+that device, and the host returned `allowed-once` — the operation then completed. The
+device path had already been proven separately by `npm run test-question`
+(`allowed-once` in 55.7 s against `phone-32e35653`), which is the diagnostic to reach
+for when DSH routing, rather than the device, is in question.
+
 ### Environment findings (for the next run, not code problems)
 
 - `node --test test/` without `--test-isolation=none` hits the Windows sandbox

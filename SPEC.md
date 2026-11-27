@@ -33,8 +33,11 @@ All six slices are implemented and verified: **115/115 tests green**, offline
   was closed is still visible. `scripts/pair.mjs` mints the identity out of band and
   prints a pairing link, a payload and the profile config.
 
-The automated path is complete end-to-end. The only unwitnessed step is a physical
-phone tap against the real ntfy service (manual demo).
+The automated path is complete end-to-end, and the physical step is now witnessed: on
+2026-11-27 the plugin (installed from GitHub into the `web` profile, armed) routed a
+live `danger-full-access` escalation to a paired phone over the real ntfy.sh; the owner
+tapped Approve on that phone and the host returned `allowed-once`, so the operation
+proceeded. Every layer below has been observed at least once against the real service.
 
 ## Seams (the agreed boundaries)
 
