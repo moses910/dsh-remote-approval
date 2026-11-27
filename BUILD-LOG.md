@@ -1,0 +1,311 @@
+# Build log — T1 tracer bullet
+
+Status: **complete** — build + two-axis review + independent test, all four shared
+tasks closed.
+
+## Bases used
+
+- **ds-harness-remote** — the DSH host-bundle shape: `package.json` `dsh.bundle.patch`,
+  `dsh-plugin.json` host facet, `cordis.patch.yml` insert row, and the
+  `export function apply(ctx, config)` + `export const inject` host-plugin form.
+- **DSH source** — the `approval/request` waterfall seam and the sandbox escalation
+  marker (`reason: "escalate sandbox to <mode>: <justification>"`,
+  `packages/sandbox/sandbox/src/escalation.ts`), plus `ctx.on(..., { prepend: true })`.
+- **dsh-Go** — the mobile client + `sdk/plugin-kit` base for the phone surface in
+  T2–T6.
+
+## What was built
+
+Bundle: `index.js`, `dsh-plugin.json`, `cordis.patch.yml`, `package.json`.
+Source: `src/constants.js`, `src/types.js`, `src/delivery.js`, `src/answerer.js`, `src/plugin.js`.
+Tests: `test/answerer.test.js` (9), `test/delivery.test.js` (4), `test/plugin.test.js` (4).
+
+## Behavior
+
+- Only **armed + sandbox escalation** routes to the phone; every other request defers
+  through `next()` and is never published.
+- `approve` → `allowed-once`; `deny`/`timeout`/`unavailable` → `rejected` (fail closed);
+  an abort (pre-flight or mid-flight) → `cancelled`.
+- The answerer is **prepended** so it reaches an armed escalation before the local UI.
+- Delivery replies are **correlated by `requestId`**; late/foreign replies are ignored.
+- `dispose()` detaches the scripted phone, disarms, and unregisters exactly once.
+
+## Review outcomes (two axes, run independently)
+
+| Axis | Findings | Resolution |
+|---|---|---|
+| **Spec** | 1 blocker, 2 major, 3 minor, 1 nit | Blocker (escalation-only routing) fixed; both majors (object `reason`, missing `prepend`) fixed; mid-flight abort fixed; request correlation fixed; patch `armed:false` fixed; requestId derivation deferred to T3. |
+| **Standards** | 0 blocker, 0 major, 7 minor, 4 nit | All fixed: phone detach on dispose, per-attach detach, shared `DEFAULT_TIMEOUT_MS`, plugin cleanup test, scenario constants, removed write-by-construction assertion, `isArmed` validation. |
+
+## Test result
+
+```
+node --test --test-isolation=none test/
+tests 17 | pass 17 | fail 0 | duration ~209 ms
+```
+
+`plain node --test test/` hits the Windows sandbox child-process `EPERM` boundary;
+the isolation flag runs the same suite in-process. This is environmental, not a
+code failure.
+
+## Next frontier
+
+**T2 — Pairing & revocation** (the first ticket blocked only by T1). The carrier seam
+already carries `requestId` correlation, and `pair`/`revoke` slot in beside
+`arm`/`disarm`. The real phone delivery (T5/T6) builds on `dsh-Go`'s client.
+
+---
+
+## T2 — pairing & revocation (build log)
+
+Status: **complete** — build + two-axis review + independent test, all tasks closed.
+
+### What was built
+
+- `src/pairing.js` — `DeviceRegistry`: `pair()` (out-of-band `{ deviceId, key }`),
+  `register()` (requires a key; only `pair()` mints them), `isPaired`,
+  `pairedDevices`, `revoke`, `revokeAll`, `size`. `pair()` skips taken ids.
+- `src/delivery.js` — device-addressed `InMemoryCarrier`
+  (`subscribe(deviceId)`, `publish(question, recipients)`, `onDecision`, `respond`),
+  `PairedPhone` (holds its identity, answers under its `deviceId`), and
+  `InMemoryDelivery({ carrier, registry })` that addresses only paired devices and
+  re-checks `isPaired` at decision time (mid-flight revocation).
+- `src/plugin.js` — builds registry/carrier/delivery, adopts `config.pairing`, and
+  returns the idempotent cleanup **augmented with the pairing control surface**
+  (`pair`/`register`/`attachPhone`/`revoke`/`revokeAll`/`isPaired`/`pairedDevices`);
+  `revoke`/`revokeAll` also detach the matching phone.
+- Tests: `pairing` (11), `delivery` (17), `answerer` (11), `plugin` (12) + a shared
+  `test/helpers.js`.
+
+### Review outcomes (two axes, run independently)
+
+| Axis | Findings | Resolution |
+|---|---|---|
+| **Spec** | 1 major, 2 minor, 3 nit | Major (pairing surface unreachable in shipped wiring) fixed with the control surface; key-validation + detach-on-revoke fixed; revoke-one-of-many coverage added; bundle metadata bumped. |
+| **Standards** | 5 minor, 7 nit | Publish guarded (fail closed, no timer leak), `pair()` id-collision fixed, typedefs completed, shared `withDeadline`, dispose test now asserts disarm, vacuous assertions removed, dead helper params dropped, key getter removed, `publish` recipients required, weak elapsed bound hardened. |
+
+### Test result
+
+```
+node --test --test-isolation=none test/
+tests 51 | pass 51 | fail 0 | duration ~442 ms
+```
+
+### Next frontier
+
+**T3 — authenticated, bound, single-use decisions.** The registry now provisions the
+key T3 will verify against; the remaining work is signatures over
+`(request id + decision + nonce)`, TTL, and anti-replay.
+
+---
+
+## T3 — signed, bound, single-use decisions (build log)
+
+Status: **complete** — built and verified directly (Agent Teams was unavailable in
+this session, so there was no separate review-agent loop).
+
+### What was built
+
+- `src/decision.js` — HMAC-SHA256 decision envelopes: `canonicalDecision`,
+  `createEnvelope`, `signEnvelope`, `verifyEnvelope` (constant-time compare; TTL and
+  future-skew checks; reason codes `malformed`/`vocabulary`/`signature`/`future`/`ttl`).
+- `src/ledger.js` — `AcceptedDecisions`: single-use request-id ledger.
+- `src/pairing.js` — `keyOf(deviceId)` so the host can verify a device's signature.
+- `src/delivery.js` — `respond(deviceId, envelope)`; `PairedPhone` signs each decision
+  with its key; `InMemoryDelivery` verifies (still paired + request match + signature
+  + TTL) and accepts exactly once, failing closed on a replayed request id.
+- `src/plugin.js` — one shared ledger and `ttlMs` config.
+- Tests: `decision` (8), `ledger` (2); `delivery` (+5 T3); `answerer`/`pairing`
+  fixtures updated to signed envelopes.
+
+### Verification
+
+```
+node --test --test-isolation=none test/
+tests 67 | pass 67 | fail 0 | duration ~672 ms
+```
+
+### Self-review
+
+- Replay, stale, tampered, wrong-key, and cross-request decisions all fail closed
+  (dedicated tests).
+- The pairing key never crosses the carrier (unchanged from T2).
+- Imports are local plus `node:crypto`; no external package.
+
+### Next frontier
+
+**T4 — confidential questions** (encrypt the question payload so the relay sees only
+metadata), then T5/T6 (real ntfy carrier + phone surface).
+
+---
+
+## T4 — confidential sealed questions (build log)
+
+Status: **complete** — build + two-axis review + independent test.
+
+### What was built
+
+- `src/seal.js` — per-device HKDF-SHA256 question key; AES-256-GCM sealing into the
+  wire `{v, kind, sentAt, iv, tag, data}` (metadata AAD-bound so a relay cannot rewrite
+  it); `openQuestion` validates and throws on a wrong key or tamper.
+- `src/delivery.js` — seals the question per paired device and publishes opaque wires;
+  `PairedPhone` decrypts then signs; a decryption failure stays silent → fail closed.
+- `src/pairing.js` — pairing keys are now 32-byte CSPRNG `base64url` (the major fix:
+  that key is the T3 HMAC secret and the T4 HKDF IKM).
+- Tests: `seal` (6); delivery/answerer fixtures updated to open sealed wires.
+
+### Review outcomes (two axes, run independently)
+
+| Axis | Findings | Resolution |
+|---|---|---|
+| **Spec** | 0 blocker, 0 major, 1 minor, 1 nit | The T2-era routing test now publishes a sealed wire; unused subscriber params renamed. |
+| **Standards** | 1 major, 3 minor, 7 nit | Major: pairing key was `Math.random` (~41 bits) → `randomBytes(32)`; seal metadata AAD-bound; seal-time `toolName`/`reason` validation; typedef drift fixed; formatting; test assertions pinned; release metadata bumped. |
+
+### Test result
+
+```
+node --test --test-isolation=none test/
+tests 76 | pass 76 | fail 0 | duration ~700 ms
+```
+
+### Next frontier
+
+**T5 — real carrier (ntfy) behind the delivery contract**, then T6 — the phone surface.
+
+---
+
+## T5 — ntfy carrier + T6 — phone surface (build log)
+
+Status: **complete** — built, then the T5+T6 review findings (`FIXES-T56.md`) applied.
+
+### What was built
+
+- `src/carrier-ntfy.js` — `topicFor` (the shared secret-derived topic formula),
+  `createNtfyCarrier` host/phone modes behind the same carrier contract as
+  `InMemoryCarrier`, and `createHttpTransport` (POST + NDJSON `/json` stream) with
+  bounded-backoff reconnect.
+- `phone/crypto.js` — WebCrypto topic / HKDF / AES-256-GCM / HMAC helpers,
+  byte-compatible with the Node host (`src/seal.js`, `src/decision.js`).
+- `phone/urls.js` — DOM-free `questionStreamUrl` / `decisionPublishUrl` builders over
+  `topicFor` (importable from Node so the URL wiring is testable).
+- `phone/app.js` — pairing, `EventSource` subscription, sealed-question rendering,
+  signed Approve/Deny POSTs; a connect-generation guard so overlapping connects
+  cannot orphan a stream or throw after an `await`.
+- `phone/index.html`, `phone/sw.js`, `phone/manifest.webmanifest`, `phone/icon.svg`,
+  `phone/README.md` — the installable PWA.
+- `src/plugin.js` — real carrier wiring: `config.ntfy = { baseUrl }` builds
+  `createNtfyCarrier({ transport: createHttpTransport({ baseUrl }), registry })`,
+  `config.carrier` injects an already-built carrier, and with neither the default
+  stays `InMemoryCarrier`. The carrier is started after pairing (`start()`) and
+  stopped on `dispose()` (`carrier.stop?.()`).
+- Tests: `test/carrier-ntfy.test.js` (16), `test/phone.test.js` (cross-impl, no
+  conditional skip) and `test/plugin.test.js` (+4: injected carrier, runtime pair
+  start, wiring validation, offline `config.ntfy` start).
+
+### Review fixes applied
+
+| Item | Resolution |
+|---|---|
+| Conditional T5 import + skipped cross-impl test | Static top-level `import { topicFor as hostTopicFor } from '../src/carrier-ntfy.js'`; no skips. |
+| `connect()` overlapping/after-`await` races | `const p = pairing` + `const gen = ++connectGeneration` captured before the topic `await`; bail and `source.close()` unless both still current; `.catch()` attached at every `void connect()` call site. |
+| Device paired **after** `start()` never subscribed | Carrier lazily ensures each device's `'d'` subscription from `publish()`/`onDecision()` (idempotent, keyed by device, re-subscribed on key change); pair-after-start parity test resolves `'approve'`. |
+| `src/plugin.js` could only use the in-memory carrier | `config.ntfy`/`config.carrier` wiring, `start()` after pairing and for runtime pairs, `carrier.stop?.()` in `dispose()`; injected fake-carrier test plus an offline `config.ntfy` start test. With `config.ntfy` the real phone answers, so the scripted host-side stand-in is not auto-attached. |
+| Tautological T6 tests | Canonical-order test passes fields in a different insertion order; HKDF key-length assertion replaced with shape/extractability checks plus the decryption proof; envelope self-compare replaced with explicit field assertions; IV tamper uses `flipFirstByte(wire.iv)`. |
+| Vacuous topic-leak assertion | 12-character key-window check; plus a test feeding ntfy's real `{ event: 'message', message }` shape through host `start()` and phone `subscribe()`. |
+| No reconnect on a dropped `/json` stream | `createHttpTransport` re-opens with bounded exponential backoff (50 ms doubling, 5 s cap), reset on the first message, cancelled by unsubscribe; a stub stream that closes then reopens is tested. |
+| Release metadata | `0.5.0-t5t6`, T5+T6 description, `"phone/"` in `files`; `dsh-plugin.json` version bumped. |
+| Nits | Dead `#pair` lookup removed; service-worker registration failure surfaced; unused `TOPIC_PREFIX`/`TOPIC_DIGEST_LENGTH` exports dropped; phone-mode `deviceId` documented as a contract shape; `src/types.js` header T1–T6, `CarrierContract` start/stop/counters + `PhoneIdentity`. |
+
+### Deferred (recorded, not built)
+
+- **T6 UI expiry vs configurable host timeout.** The phone hard-codes
+  `QUESTION_FRESH_MS = 60_000`; the host fail-closed timeout is
+  `DEFAULT_TIMEOUT_MS = 60_000`, but `apply(ctx, { timeoutMs })` can change it.
+  Drift guard: `test/phone.test.js` asserts
+  `QUESTION_FRESH_MS === DEFAULT_TIMEOUT_MS`. Caveat: a non-default host
+  `timeoutMs` still makes the phone's expired/live label wrong; carrying the
+  timeout in the pairing payload is the T6 follow-up.
+- **Full render → tap → POST behavioral test of `phone/app.js`.** Current coverage is
+  the crypto cross-implementation suite, shell/wiring static checks, and the
+  DOM-free URL helpers; exercising the DOM event path (render a question, click
+  Approve, POST the envelope) needs a DOM harness — recorded as a T6 follow-up.
+- **Multi-host pairing / signed revoke-all from the phone.** SPEC-level: the current
+  model is one host ↔ one phone identity; mutual revocation needs a protocol
+  change, so it is deferred rather than half-built.
+
+### Test result
+
+```
+node --test --test-isolation=none test/
+tests 109 | pass 109 | fail 0 | skipped 0 | duration ~1.1 s
+```
+
+---
+
+## T7 — delivery to a phone, and the three test layers (build log)
+
+Status: **complete** — repo packaging, wake path, and every layer below run against the
+real ntfy relay.
+
+### What was built
+
+- **Wake ping** (`src/carrier-ntfy.js`): a third per-device topic, `topicFor('p', key)`.
+  Each question now also posts a fixed-title/fixed-body ntfy notification with a
+  `Click` header pointing at the approver page (`config.approvalUrl`), so the ntfy
+  mobile app can raise a real OS notification. `ping: false` disables it. The carrier
+  never derives the ping from the question: no tool name, no justification, no request
+  id. `createHttpTransport().publish()` grew an optional ntfy-header argument.
+- **Pairing link + payload** (`scripts/pair.mjs`, `phone/app.js`): the loader discards
+  `apply()`'s return value, so `pair()` is unreachable from a real profile; a
+  pre-provisioned `config.pairing` is the only production path. The script mints one,
+  writes `pairing.json` (gitignored), and prints a `#pair=<base64url>` link, the
+  payload, the wake topic, and the profile YAML. The page adopts the fragment, strips
+  it from the address bar, and also accepts the link pasted into the payload box.
+- **History catch-up** (`phone/app.js`, `phone/urls.js`): an ntfy stream only carries
+  what is published after it attaches, so the page now re-reads the last two minutes of
+  its question topic on every (re)connect (`?poll=1&since=2m`) and feeds it through the
+  same render path; `seen` keeps a redelivery from rendering twice.
+- **Honest deadlines** (`src/seal.js`, `src/answerer.js`, `src/plugin.js`,
+  `phone/app.js`): the host seals `expiresAt` into the question so the card expires on
+  the host's clock, and `ttlMs` now defaults to `timeoutMs + 5 s`
+  (`resolveDecisionTtlMs`) instead of a flat 30 s. Bug this fixes: with the old
+  default, a tap at 40 s of a 60 s window was signed, shown as "sent" on the phone, and
+  then rejected by the host as stale.
+- **Repo packaging**: `README.md`, `LICENSE`, `.gitignore`, `.gitattributes`,
+  `.npm-cache/` ignored, and a root `index.html` that redirects GitHub Pages to
+  `./phone/` (no duplicated copy of the phone files).
+- **Test layers**: `scripts/e2e-ntfy.mjs` (headless dry run over the real relay) and
+  `scripts/ui-test.mjs` (real Chrome over CDP, real page, real tap).
+
+### Evidence
+
+```
+node --test --test-isolation=none test/     tests 115 | pass 115 | fail 0
+npm run e2e                                 all 7 checks, 5.1 s over https://ntfy.sh
+npm run ui-test                             Chrome: card "fs.write" / NEEDS A DECISION
+                                            -> Approve -> allowed-once
+```
+
+The dry run proves: approve -> `allowed-once`, deny -> `rejected`, silence ->
+`rejected` after 2.5 s, the wake ping carries the approver link and none of
+`fs.write` / the justification, and a replay is refused by the ledger. The browser run
+proves: pairing from the link clears the hash, the tool and reason render, a fresh
+question is not "Expired", Approve sends a signed envelope, and the host grants it.
+
+### Environment findings (for the next run, not code problems)
+
+- `node --test test/` without `--test-isolation=none` hits the Windows sandbox
+  child-process `EPERM` boundary; the in-process form is the supported one.
+- Chrome cannot start under `workspace-write` at all: `FATAL mojo
+  platform_channel.cc: Access is denied`, i.e. it cannot create its named pipes. The
+  browser test therefore needs one `danger-full-access` run, or an ordinary terminal.
+  Inside it, Playwright's `launch()` also fails (`spawn EPERM`) for the same reason, so
+  the script starts Chrome with `--remote-debugging-port=0` and attaches over CDP.
+- `npm install` writes its cache outside the workspace and is refused; setting
+  `npm_config_cache` to a workspace path makes dev dependency installs work.
+
+### Still open
+
+- Arm/disarm needs a profile edit + reload; there is no runtime switch (recorded in
+  SPEC's follow-ups).
+- The physical phone tap is the one layer no script can claim.

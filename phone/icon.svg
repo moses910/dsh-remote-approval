@@ -1,0 +1,15 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 192 192" role="img" aria-label="DSH Remote Approval">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#17233c"/>
+      <stop offset="1" stop-color="#0b1220"/>
+    </linearGradient>
+    <linearGradient id="shield" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#5b9dff"/>
+      <stop offset="1" stop-color="#2f6fd6"/>
+    </linearGradient>
+  </defs>
+  <rect width="192" height="192" rx="42" fill="url(#bg)"/>
+  <path d="M96 30 150 52v42c0 31-21 55-54 68-33-13-54-37-54-68V52Z" fill="url(#shield)" fill-opacity="0.16" stroke="url(#shield)" stroke-width="8" stroke-linejoin="round"/>
+  <path d="m70 98 18 18 36-40" fill="none" stroke="#e8eef9" stroke-width="12" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1,0 +1,35 @@
+{
+  "name": "dsh-remote-approval",
+  "version": "0.6.0",
+  "description": "Phone answerer for DeepSeek Harness sandbox escalations: sealed questions over ntfy, signed single-use decisions, an installable phone PWA, and a contentless wake ping for the ntfy app",
+  "private": true,
+  "type": "module",
+  "main": "./index.js",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml"
+  },
+  "files": [
+    "index.js",
+    "src/",
+    "phone/",
+    "dsh-plugin.json",
+    "cordis.patch.yml"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "license": "MIT",
+  "scripts": {
+    "test": "node --test --test-isolation=none test/",
+    "e2e": "node scripts/e2e-ntfy.mjs",
+    "ui-test": "node scripts/ui-test.mjs",
+    "pair": "node scripts/pair.mjs",
+    "serve": "node scripts/serve-phone.mjs"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.1"
+  }
+}

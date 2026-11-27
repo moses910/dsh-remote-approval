@@ -1,0 +1,23 @@
+# Dependencies
+node_modules/
+# Local npm cache used when the default one is outside the sandbox
+.npm-cache/
+
+# Local pairing identity (minted by `npm run pair`; never commit)
+pairing.json
+*.local.json
+
+# Environment and OS noise
+.env
+.DS_Store
+Thumbs.db
+
+# Local tooling
+.tools/
+
+# Archify working state and generated sidecars
+.archify/
+*.finalize.json
+*.finalize-summary.json
+*.browser-check.json
+*.delivery.json

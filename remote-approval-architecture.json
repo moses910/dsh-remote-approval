@@ -1,0 +1,68 @@
+{
+  "schema_version": 1,
+  "diagram_type": "architecture",
+  "meta": {
+    "title": "Remote Escalation Approval — Architecture",
+    "output": "remote-approval-architecture.html",
+    "quality_profile": "showcase",
+    "locale": "en"
+  },
+  "layout": { "mode": "auto" },
+  "components": [
+    { "id": "agent", "type": "backend", "label": "DSH Agent", "sublabel": "tool calls" },
+    { "id": "approval", "type": "security", "label": "Approval Service", "sublabel": "policy + audit" },
+    { "id": "plugin", "type": "security", "label": "Phone Answerer", "sublabel": "our plugin", "tag": "prepended" },
+    { "id": "pairing", "type": "security", "label": "DeviceRegistry", "sublabel": "pair / revoke / keys" },
+    { "id": "delivery", "type": "security", "label": "Delivery + Sealing", "sublabel": "AES-256-GCM" },
+    { "id": "ledger", "type": "security", "label": "AcceptedDecisions", "sublabel": "single-use" },
+    { "id": "ntfy", "type": "messagebus", "label": "Carrier (ntfy)", "sublabel": "opaque relay" },
+    { "id": "phone", "type": "frontend", "label": "Phone PWA", "sublabel": "decrypt + sign" },
+    { "id": "owner", "type": "external", "label": "Owner", "sublabel": "stepped away" }
+  ],
+  "boundaries": [
+    { "kind": "region", "label": "DSH Host", "wraps": ["agent", "approval", "plugin", "pairing", "delivery", "ledger"] }
+  ],
+  "connections": [
+    { "id": "escalate", "from": "agent", "to": "approval", "label": "escalation", "variant": "emphasis" },
+    { "id": "ask", "from": "approval", "to": "plugin", "label": "approval/request", "variant": "security" },
+    { "id": "gate", "from": "plugin", "to": "pairing", "label": "paired?" },
+    { "id": "deliver", "from": "plugin", "to": "delivery", "label": "deliver" },
+    { "id": "accept", "from": "delivery", "to": "ledger", "label": "accept once" },
+    { "id": "seal", "from": "delivery", "to": "ntfy", "label": "sealed wire", "variant": "security" },
+    { "id": "push", "from": "ntfy", "to": "phone", "label": "push", "variant": "dashed" },
+    { "id": "render", "from": "phone", "to": "owner", "label": "render / tap" },
+    { "id": "sign", "from": "phone", "to": "ntfy", "label": "signed decision", "variant": "security" },
+    { "id": "envelope", "from": "ntfy", "to": "delivery", "label": "envelope", "variant": "dashed" },
+    { "id": "outcome", "from": "delivery", "to": "approval", "label": "allowed-once / rejected", "variant": "dashed" },
+    { "id": "audit", "from": "approval", "to": "agent", "label": "outcome + audit", "variant": "dashed" }
+  ],
+  "cards": [
+    {
+      "dot": "cyan",
+      "title": "Host",
+      "items": [
+        "Answerer joins approval/request, prepended",
+        "Routing: armed + escalation only",
+        "Runtime pair / attachPhone / revoke control surface"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Crypto",
+      "items": [
+        "Per-device AES-256-GCM sealing",
+        "HMAC decision bound to request id + nonce",
+        "Single-use ledger; TTL enforced"
+      ]
+    },
+    {
+      "dot": "emerald",
+      "title": "Transport & phone",
+      "items": [
+        "ntfy carries only opaque wires",
+        "Phone PWA decrypts, renders, signs",
+        "In-memory carrier is the default"
+      ]
+    }
+  ]
+}

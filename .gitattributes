@@ -1,0 +1,5 @@
+# Normalise line endings: the code is LF everywhere, on every OS.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.zip binary

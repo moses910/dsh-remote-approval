@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1220">
+  <meta name="color-scheme" content="dark">
+  <meta name="description" content="Remote approval for DeepSeek Harness sandbox escalations: review the tool and the agent's reason, then approve or deny from your phone.">
+  <title>DSH Remote Approval</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #131c2e;
+      --panel-2: #1a2539;
+      --line: #24314a;
+      --text: #e8eef9;
+      --muted: #93a4c0;
+      --accent: #5b9dff;
+      --approve: #1f9d62;
+      --approve-press: #17804e;
+      --deny: #c5454f;
+      --deny-press: #a43640;
+      --warn: #d9a441;
+      --radius: 14px;
+      color-scheme: dark;
+    }
+
+    * { box-sizing: border-box; }
+
+    html, body { margin: 0; padding: 0; }
+
+    body {
+      min-height: 100dvh;
+      background: radial-gradient(1200px 600px at 50% -10%, #17233c 0%, var(--bg) 60%);
+      color: var(--text);
+      font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+      padding: max(12px, env(safe-area-inset-top)) 14px max(20px, env(safe-area-inset-bottom));
+    }
+
+    main {
+      max-width: 480px;
+      margin: 0 auto;
+    }
+
+    header { padding: 8px 4px 14px; }
+
+    h1 {
+      margin: 0;
+      font-size: 1.35rem;
+      font-weight: 650;
+      letter-spacing: -0.01em;
+    }
+
+    h1 .dot {
+      display: inline-block;
+      width: 9px;
+      height: 9px;
+      border-radius: 50%;
+      margin-right: 8px;
+      vertical-align: 2px;
+      background: var(--muted);
+    }
+
+    h1 .dot.live { background: #38d39a; box-shadow: 0 0 10px rgba(56, 211, 154, 0.7); }
+
+    .status { margin: 6px 0 0; color: var(--muted); font-size: 0.9rem; min-height: 1.3em; }
+    .status.warn { color: var(--warn); }
+    .status.error { color: #ef8a92; }
+
+    section {
+      background: var(--panel);
+      border: 1px solid var(--line);
+      border-radius: var(--radius);
+      padding: 16px;
+      margin-bottom: 14px;
+    }
+
+    h2 {
+      margin: 0 0 12px;
+      font-size: 1rem;
+      font-weight: 600;
+      color: #cddaf0;
+    }
+
+    form { display: grid; gap: 10px; }
+
+    label { display: grid; gap: 5px; font-size: 0.82rem; color: var(--muted); }
+
+    input, textarea {
+      width: 100%;
+      padding: 11px 12px;
+      border-radius: 10px;
+      border: 1px solid var(--line);
+      background: var(--panel-2);
+      color: var(--text);
+      font: inherit;
+      font-size: 0.95rem;
+    }
+
+    input:focus, textarea:focus { outline: 2px solid var(--accent); outline-offset: 1px; }
+
+    details { border: 1px dashed var(--line); border-radius: 10px; padding: 8px 10px; }
+    summary { cursor: pointer; color: var(--muted); font-size: 0.85rem; }
+    details label { margin-top: 8px; }
+
+    button {
+      border: 0;
+      border-radius: 12px;
+      padding: 12px 16px;
+      font: inherit;
+      font-weight: 600;
+      cursor: pointer;
+      color: var(--text);
+      background: var(--panel-2);
+    }
+
+    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    button:disabled { opacity: 0.55; cursor: default; }
+
+    #pair { background: var(--accent); color: #06122a; }
+
+    #forget { background: transparent; border: 1px solid var(--line); color: var(--muted); }
+
+    .hint { margin: 10px 2px 0; color: var(--muted); font-size: 0.8rem; }
+    .empty { margin: 0; color: var(--muted); font-size: 0.9rem; }
+    .empty[hidden] { display: none; }
+
+    ul#questions { list-style: none; margin: 0; padding: 0; display: grid; gap: 12px; }
+    ul#questions:empty { display: none; }
+
+    .question {
+      background: var(--panel-2);
+      border: 1px solid var(--line);
+      border-left: 4px solid var(--accent);
+      border-radius: 12px;
+      padding: 13px 13px 12px;
+    }
+
+    .question .meta {
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+      color: var(--muted);
+      font-size: 0.74rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+    }
+
+    .question .tool {
+      margin: 8px 0 4px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 1.02rem;
+      font-weight: 600;
+      word-break: break-word;
+    }
+
+    .question .reason {
+      margin: 0 0 12px;
+      color: #d7e2f4;
+      font-size: 0.94rem;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+
+    .question .actions { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .question .actions button { padding: 13px 10px; }
+
+    .approve { background: var(--approve); }
+    .approve:active:not(:disabled) { background: var(--approve-press); }
+    .deny { background: var(--deny); }
+    .deny:active:not(:disabled) { background: var(--deny-press); }
+
+    .question.sent { border-left-color: var(--muted); }
+    .question.sent .actions { display: none; }
+    .question.expired { border-left-color: var(--warn); }
+    .question.expired .actions { display: none; }
+
+    .outcome { margin: 0; font-size: 0.88rem; font-weight: 600; }
+    .outcome.sent { color: #6fd3a4; }
+    .outcome.expired { color: var(--warn); }
+    .outcome.error { color: #ef8a92; }
+
+    footer { margin: 4px 4px 0; color: var(--muted); font-size: 0.78rem; text-align: center; }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1><span class="dot" id="live-dot" aria-hidden="true"></span>DSH Remote Approval</h1>
+      <p class="status" id="status" role="status">Not paired</p>
+    </header>
+
+    <section aria-labelledby="pairing-title">
+      <h2 id="pairing-title">Pair this phone</h2>
+      <form id="pairing-form" autocomplete="off">
+        <label>ntfy server URL
+          <input id="base-url" name="baseUrl" type="url" inputmode="url" value="https://ntfy.sh" placeholder="https://ntfy.sh" required>
+        </label>
+        <label>Device id
+          <input id="device-id" name="deviceId" type="text" placeholder="device-1" required>
+        </label>
+        <label>Pairing key
+          <input id="pairing-key" name="key" type="password" placeholder="base64url secret from the host" required spellcheck="false">
+        </label>
+        <details>
+          <summary>Or paste the host pairing payload</summary>
+          <label>Pairing payload (JSON)
+            <textarea id="pairing-payload" name="pairingPayload" rows="3" spellcheck="false"
+              placeholder='{"deviceId":"device-1","key":"…","baseUrl":"https://ntfy.sh"}'></textarea>
+          </label>
+        </details>
+        <button type="submit" id="pair">Pair</button>
+        <button type="button" id="forget" hidden>Forget this device</button>
+      </form>
+      <p class="hint">Pairing is out of band. The key never travels over ntfy; only signed decisions do.</p>
+    </section>
+
+    <section aria-labelledby="inbox-title">
+      <h2 id="inbox-title">Pending questions</h2>
+      <p class="empty" id="empty">No questions yet. Keep this page open to receive pushes.</p>
+      <ul id="questions" aria-live="polite"></ul>
+    </section>
+
+    <footer>Every approval is single-use, signed, and bound to one request.</footer>
+  </main>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

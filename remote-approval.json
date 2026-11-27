@@ -1,0 +1,74 @@
+{
+  "schema_version": 1,
+  "diagram_type": "sequence",
+  "meta": {
+    "title": "Remote Escalation Approval — How It Works",
+    "output": "remote-approval.html",
+    "locale": "en",
+    "quality_profile": "showcase"
+  },
+  "participants": [
+    { "id": "agent", "type": "backend", "label": "DSH Agent", "sublabel": "tool call needs full access" },
+    { "id": "approval", "type": "security", "label": "Approval Service", "sublabel": "policy + audit" },
+    { "id": "answerer", "type": "security", "label": "Phone Answerer", "sublabel": "our plugin" },
+    { "id": "carrier", "type": "messagebus", "label": "Carrier (ntfy)", "sublabel": "push relay" },
+    { "id": "phone", "type": "frontend", "label": "Phone App", "sublabel": "paired PWA" },
+    { "id": "owner", "type": "external", "label": "Owner", "sublabel": "stepped away" }
+  ],
+  "segments": [
+    { "from": 150, "to": 250, "label": "Escalate" },
+    { "from": 255, "to": 435, "label": "Seal & push" },
+    { "from": 436, "to": 515, "label": "Decide" },
+    { "from": 520, "to": 820, "label": "Sign, verify & grant" }
+  ],
+  "messages": [
+    { "id": "escalate", "from": "agent", "to": "approval", "y": 160, "label": "request full access", "variant": "emphasis", "note": "reason: escalate sandbox to <mode>: <justification>" },
+    { "id": "ask", "from": "approval", "to": "answerer", "y": 230, "label": "approval/request", "variant": "security", "note": "prepended; armed + escalation only" },
+    { "id": "publish", "from": "answerer", "to": "carrier", "y": 300, "label": "publish sealed wire", "variant": "default", "note": "AES-256-GCM per device; opaque wire" },
+    { "id": "push", "from": "carrier", "to": "phone", "y": 370, "label": "push over ntfy", "variant": "dashed", "note": "topic derived from the pairing key" },
+    { "id": "render", "from": "phone", "to": "owner", "y": 440, "label": "render prompt", "variant": "default", "note": "decrypt; show tool name + reason" },
+    { "id": "tap", "from": "owner", "to": "phone", "y": 510, "label": "tap Approve / Deny", "variant": "emphasis" },
+    { "id": "sign", "from": "phone", "to": "carrier", "y": 580, "label": "signed decision", "variant": "security", "note": "HMAC over requestId + decision + nonce + issuedAt" },
+    { "id": "deliver", "from": "carrier", "to": "answerer", "y": 650, "label": "deliver envelope", "variant": "dashed" },
+    { "id": "verify-grant", "from": "answerer", "to": "approval", "y": 720, "label": "allowed-once / rejected", "variant": "return", "note": "signature + TTL + single-use ledger" },
+    { "id": "outcome", "from": "approval", "to": "agent", "y": 790, "label": "outcome + audit", "variant": "return", "note": "ask/outcome logged; grant is one-shot" }
+  ],
+  "activations": [
+    { "participant": "agent", "from": 155, "to": 795, "type": "backend" },
+    { "participant": "approval", "from": 160, "to": 790, "type": "security" },
+    { "participant": "answerer", "from": 230, "to": 725, "type": "security" },
+    { "participant": "carrier", "from": 300, "to": 655, "type": "messagebus" },
+    { "participant": "phone", "from": 370, "to": 585, "type": "frontend" },
+    { "participant": "owner", "from": 440, "to": 515, "type": "external" }
+  ],
+  "cards": [
+    {
+      "dot": "emerald",
+      "title": "Happy path",
+      "items": [
+        "Escalation → sealed push → tap → signed decision → verified grant",
+        "The grant is allowed-once: exactly one action, exactly once",
+        "The carrier sees only an opaque wire plus metadata"
+      ]
+    },
+    {
+      "dot": "rose",
+      "title": "Crypto layers",
+      "items": [
+        "T4: AES-256-GCM sealed question, HKDF per device",
+        "T3: HMAC decision bound to requestId + nonce + TTL",
+        "T2: out-of-band pairing with immediate revoke",
+        "Ledger: every request id accepted exactly once"
+      ]
+    },
+    {
+      "dot": "amber",
+      "title": "Fail closed",
+      "items": [
+        "No paired device → rejected",
+        "No answer within the timeout → rejected",
+        "Replay, stale, tampered, or cross-request → rejected"
+      ]
+    }
+  ]
+}

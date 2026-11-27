@@ -1,0 +1,18 @@
+# DSH loader patch for the remote-approval bundle (T5: ntfy carrier; T6: phone PWA).
+# Safe default: `armed: false` means nothing routes to the phone until the owner
+# arms remote approval. Pairing is out-of-band: a real deployment supplies the
+# `pairing` identity from the QR/out-of-band flow; `phoneBehavior: approve` is the
+# T2 PairedPhone stand-in so the demo can grant a paired device.
+# Real phone delivery: add `ntfy: { baseUrl: https://ntfy.sh }` (the plugin then
+# builds + starts the ntfy carrier) or `carrier: <injected carrier>`; without
+# either, the offline InMemoryCarrier stays in place.
+- insert:
+    - id: dsh-remote-approval
+      name: dsh-remote-approval
+      inject:
+        - approval
+      config:
+        enabled: true
+        armed: false
+        timeoutMs: 60000
+        phoneBehavior: approve
