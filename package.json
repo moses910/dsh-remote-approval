@@ -29,6 +29,7 @@
     "pair": "node scripts/pair.mjs",
     "test-question": "node scripts/test-question.mjs",
     "test-ping": "node scripts/test-ping.mjs",
+    "test-push": "node scripts/test-push.mjs",
     "serve": "node scripts/serve-phone.mjs"
   },
   "devDependencies": {
