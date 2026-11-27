@@ -10,7 +10,7 @@
  * HKDF-SHA256, AES-128-GCM and ES256, which is everything both RFCs need. The
  * encryption is verified byte-for-byte against RFC 8291's published test vector in
  * `test/webpush.test.js`, which is the only honest way to know the wire format is right
- * 鈥?a self-consistent encrypt/decrypt pair would pass while being incompatible with
+ * -?a self-consistent encrypt/decrypt pair would pass while being incompatible with
  * every real browser.
  *
  * Base64url without padding everywhere, matching the Subscription API's `keys`.
@@ -18,18 +18,18 @@
 
 import { createCipheriv, createECDH, createHmac, createPrivateKey, randomBytes, sign } from 'node:crypto';
 
-/** The HKDF info prefix for the subscription's key material (RFC 8291 搂3.3). */
+/** The HKDF info prefix for the subscription's key material (RFC 8291 -3.3). */
 const KEY_INFO_PREFIX = Buffer.from('WebPush: info\0', 'utf8');
-/** Content coding info strings (RFC 8188 搂2.2 / RFC 8291 搂3.4). */
+/** Content coding info strings (RFC 8188 -2.2 / RFC 8291 -3.4). */
 const CEK_INFO = Buffer.from('Content-Encoding: aes128gcm\0', 'utf8');
 const NONCE_INFO = Buffer.from('Content-Encoding: nonce\0', 'utf8');
-/** The single-record delimiter that marks the end of the plaintext (RFC 8188 搂2). */
+/** The single-record delimiter that marks the end of the plaintext (RFC 8188 -2). */
 const RECORD_DELIMITER = 0x02;
 /** Push services are only required to accept 4096 octets; the header claims that. */
 const RECORD_SIZE = 4096;
 /** A P-256 uncompressed point: 0x04 || X (32) || Y (32). */
 export const PUBLIC_KEY_BYTES = 65;
-/** The authentication secret length mandated by RFC 8291 搂3.2. */
+/** The authentication secret length mandated by RFC 8291 -3.2. */
 export const AUTH_SECRET_BYTES = 16;
 
 /** @param {Buffer} value */
@@ -72,7 +72,7 @@ function hkdfExpand(prk, info, length) {
 }
 
 /**
- * Derive the content-encryption key and nonce for one subscription (RFC 8291 搂3.4).
+ * Derive the content-encryption key and nonce for one subscription (RFC 8291 -3.4).
  *
  * @param {{ uaPublic: Buffer, authSecret: Buffer, asPrivate: Buffer, salt: Buffer }} input
  * @returns {{ cek: Buffer, nonce: Buffer, asPublic: Buffer }}
@@ -149,7 +149,7 @@ export function encryptPayload({ uaPublic, authSecret, plaintext, asPrivate, sal
   }
 
   const cipher = createCipheriv('aes-128-gcm', cek, nonce);
-  // No additional data. The header is not authenticated as AAD — RFC 8291's own test
+  // No additional data. The header is not authenticated as AAD - RFC 8291's own test
   // vector only reproduces with an empty AAD. Tampering is still caught, because the
   // salt and the ephemeral public key are inputs to the HKDF derivation: rewrite either
   // and the receiver derives a different key and the tag check fails.
@@ -200,7 +200,7 @@ function vapidSigningKey(privateKey) {
 }
 
 /**
- * Build the `Authorization` header for a push POST (RFC 8292 搂3).
+ * Build the `Authorization` header for a push POST (RFC 8292 -3).
  *
  * The audience is the push service's origin, not the full endpoint: a push service
  * rejects a token minted for anything else.

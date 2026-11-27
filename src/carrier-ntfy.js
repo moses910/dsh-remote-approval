@@ -24,6 +24,8 @@
 
 import { createHash } from 'node:crypto';
 
+import { sendPush } from './webpush.js';
+
 /** The ntfy server used when `createHttpTransport()` gets no `baseUrl`. */
 export const DEFAULT_NTFY_BASE_URL = 'https://ntfy.sh';
 /** Prefix of every derived ntfy topic (namespaced in the shared ntfy server). */
@@ -44,6 +46,30 @@ export const DEFAULT_PING_BODY = 'A sandbox escalation is waiting for your decis
 const DEFAULT_PING_PRIORITY = 'high';
 /** Default ntfy tag for a wake ping (renders as a warning glyph in the app). */
 const DEFAULT_PING_TAGS = ['warning'];
+/** The DSH sandbox escalation preamble, stripped from notification bodies. */
+const ESCALATION_PREFIX = /^escalate sandbox to [^:]+:\s*/;
+/** How much of the agent's justification fits on a lock screen. */
+const NOTIFICATION_REASON_MAX = 140;
+
+/**
+ * The one line a notification shows: which tool wants access, and why.
+ *
+ * The full `reason` is `escalate sandbox to danger-full-access: <justification>`, which
+ * reads badly on a lock screen, so the preamble is dropped and the justification is
+ * trimmed. Deliberately the same text the approver page renders, just shorter.
+ *
+ * @param {{ toolName?: string, reason?: string } | null | undefined} question
+ * @returns {string}
+ */
+export function notificationBody(question) {
+  const tool = typeof question?.toolName === 'string' && question.toolName.length > 0
+    ? question.toolName
+    : '(tool not named)';
+  const reason = typeof question?.reason === 'string' ? question.reason.replace(ESCALATION_PREFIX, '').trim() : '';
+  if (reason.length === 0) return tool;
+  const trimmed = reason.length > NOTIFICATION_REASON_MAX ? `${reason.slice(0, NOTIFICATION_REASON_MAX - 1)}…` : reason;
+  return `${tool} — ${trimmed}`;
+}
 
 /**
  * Derive the ntfy topic for one direction of one pairing.
@@ -58,14 +84,15 @@ const DEFAULT_PING_TAGS = ['warning'];
  * guessed, and the key itself never appears in the topic. The output uses only
  * the ntfy-safe `[A-Za-z0-9_-]` charset.
  *
- * @param {'q' | 'd' | 'p'} kind `'q'` = question (host -> phone), `'d'` = decision
- *   (phone -> host), `'p'` = wake ping (host -> phone, read by the ntfy app)
+ * @param {'q' | 'd' | 'p' | 's'} kind `'q'` = question (host -> phone), `'d'` = decision
+ *   (phone -> host), `'p'` = wake ping (host -> phone, read by the ntfy app), `'s'` =
+ *   push subscription (phone -> host)
  * @param {string} key the out-of-band pairing key shared with the device
  * @returns {string} an ntfy topic name
  */
 export function topicFor(kind, key) {
-  if (kind !== 'q' && kind !== 'd' && kind !== 'p') {
-    throw new TypeError("topicFor(kind, key): kind must be 'q', 'd' or 'p'");
+  if (kind !== 'q' && kind !== 'd' && kind !== 'p' && kind !== 's') {
+    throw new TypeError("topicFor(kind, key): kind must be 'q', 'd', 'p' or 's'");
   }
   if (typeof key !== 'string' || key.length === 0) {
     throw new TypeError('topicFor(kind, key): key must be a non-empty string');
@@ -136,13 +163,17 @@ function parsePayload(message) {
  *   registry?: import('./pairing.js').DeviceRegistry,
  *   identity?: { deviceId?: string, key: string },
  *   ping?: false | { title?: string, body?: string, click?: string, priority?: string, tags?: string[] },
+ *   push?: { vapid: { publicKey: string, privateKey: string }, subject?: string },
  * }} opts
  *   `ping` (host mode only) also publishes a contentless ntfy notification to
  *   `topicFor('p', key)` for every question, so the ntfy mobile app can wake the
  *   owner. `click` is the URL the notification opens — the approver page. Pass
  *   `false` to publish questions without a wake ping.
+ *   `push` (host mode only) enables Web Push: the carrier listens on
+ *   `topicFor('s', key)` for each device's subscription and `notify()` uses it, so
+ *   the approver itself can notify a locked phone without a second app.
  */
-export function createNtfyCarrier({ transport, registry, identity, ping } = {}) {
+export function createNtfyCarrier({ transport, registry, identity, ping, push } = {}) {
   if (!transport || typeof transport.publish !== 'function' || typeof transport.subscribe !== 'function') {
     throw new TypeError('createNtfyCarrier({ transport }): transport must expose publish() and subscribe()');
   }
@@ -152,6 +183,14 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
   if (ping !== undefined && ping !== false && ping.click !== undefined && typeof ping.click !== 'string') {
     throw new TypeError('createNtfyCarrier({ ping }): ping.click must be a string when present');
   }
+  if (push !== undefined && push !== false && (typeof push !== 'object' || push === null || Array.isArray(push))) {
+    throw new TypeError('createNtfyCarrier({ push }): push must be an object like { vapid }');
+  }
+  if (push) {
+    if (!push.vapid || typeof push.vapid.publicKey !== 'string' || typeof push.vapid.privateKey !== 'string') {
+      throw new TypeError('createNtfyCarrier({ push }): push.vapid must be { publicKey, privateKey }');
+    }
+  }
   const host = registry != null;
   const phone = identity != null;
   if (!host && !phone) {
@@ -159,6 +198,9 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
   }
   if (!host && ping !== undefined && ping !== false) {
     throw new TypeError('createNtfyCarrier({ ping }): ping is host mode only (pass a registry)');
+  }
+  if (!host && push) {
+    throw new TypeError('createNtfyCarrier({ push }): push is host mode only (pass a registry)');
   }
   const wake = host && ping !== undefined && ping !== false
     ? {
@@ -191,6 +233,10 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
    * @type {Map<string, { key: string, off: () => void }>}
    */
   const decisionSubscriptions = new Map();
+  /** Push subscriptions by deviceId, published by each page on `topicFor('s')`. @type {Map<string, { endpoint: string, keys: { p256dh: string, auth: string } }>} */
+  const pushSubscriptions = new Map();
+  /** Per-device subscription-topic listeners, keyed like the decision ones. @type {Map<string, { key: string, off: () => void }>} */
+  const subscriptionTopics = new Map();
 
   /**
    * Track a transport unsubscribe so `stop()` and `subscriberCount` see it. The
@@ -279,6 +325,109 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
   function stop() {
     for (const off of [...subscriptions]) off();
     for (const deviceId of [...decisionSubscriptions.keys()]) dropDecisionSubscription(deviceId);
+    for (const deviceId of [...subscriptionTopics.keys()]) dropSubscriptionTopic(deviceId);
+  }
+
+  /**
+   * Host: listen on one device's push-subscription topic. The page republishes its
+   * subscription on every load, so a reinstalled PWA or a fresh browser replaces the
+   * stored endpoint rather than leaving a dead one behind.
+   * @param {string} deviceId
+   */
+  function ensureSubscriptionTopic(deviceId) {
+    if (!host || !push) return;
+    const key = registry.keyOf(deviceId);
+    if (typeof key !== 'string' || key.length === 0) {
+      dropSubscriptionTopic(deviceId);
+      return;
+    }
+    const current = subscriptionTopics.get(deviceId);
+    if (current && current.key === key) return;
+    if (current) dropSubscriptionTopic(deviceId);
+
+    const unsubscribe = transport.subscribe(topicFor('s', key), (message) => {
+      const parsed = parsePayload(message);
+      const subscription = parsed?.subscription;
+      if (!subscription || typeof subscription !== 'object') return;
+      const candidate = /** @type {{ endpoint?: unknown, keys?: { p256dh?: unknown, auth?: unknown } }} */ (subscription);
+      if (typeof candidate.endpoint !== 'string' || !candidate.keys) return;
+      if (typeof candidate.keys.p256dh !== 'string' || typeof candidate.keys.auth !== 'string') return;
+      pushSubscriptions.set(deviceId, {
+        endpoint: candidate.endpoint,
+        keys: { p256dh: candidate.keys.p256dh, auth: candidate.keys.auth },
+      });
+    });
+
+    let active = true;
+    const off = () => {
+      if (!active) return;
+      active = false;
+      if (subscriptionTopics.get(deviceId)?.off === off) subscriptionTopics.delete(deviceId);
+      try {
+        unsubscribe();
+      } catch {
+        // Unsubscribing must never throw into a delivery path.
+      }
+    };
+    subscriptionTopics.set(deviceId, { key, off });
+  }
+
+  /** Host: drop one device's push-subscription listener and forget its endpoint. @param {string} deviceId */
+  function dropSubscriptionTopic(deviceId) {
+    const current = subscriptionTopics.get(deviceId);
+    if (current) current.off();
+    pushSubscriptions.delete(deviceId);
+  }
+
+  /**
+   * Host: tell the owner that a question is waiting — the alert plane, separate from
+   * the sealed wire.
+   *
+   * Two carriers of the same news, because they reach different states of the phone:
+   * the ntfy ping reaches a locked screen through the ntfy app, and Web Push reaches it
+   * through the approver's own service worker. Each is optional; both are safe to fail.
+   *
+   * @param {string} deviceId
+   * @param {{ requestId?: string, toolName?: string, reason?: string }} question
+   * @returns {Promise<void>}
+   */
+  async function notify(deviceId, question) {
+    if (!host) return;
+    const key = registry.keyOf(deviceId);
+    if (typeof key !== 'string' || key.length === 0) return;
+
+    // The ping stays contentless on purpose: the ntfy app renders a notification from
+    // the title and body alone, and nothing about the operation is in it.
+    if (wake) {
+      transport.publish(topicFor('p', key), wake.body, {
+        title: wake.title,
+        click: wake.click,
+        priority: wake.priority,
+        tags: wake.tags,
+      });
+    }
+
+    if (!push) return;
+    const subscription = pushSubscriptions.get(deviceId);
+    if (!subscription) return;
+
+    const sent = await sendPush({
+      subscription,
+      // Encrypted end to end to this device's push keys: the push service carries it
+      // but cannot read it. What the lock screen shows is the owner's choice.
+      payload: JSON.stringify({
+        title: DEFAULT_PING_TITLE,
+        body: notificationBody(question),
+        requestId: question?.requestId,
+        url: wake?.click,
+      }),
+      vapid: push.vapid,
+      subject: push.subject,
+    });
+    if (sent.gone) {
+      // The browser dropped this subscription (uninstalled, cleared, expired).
+      pushSubscriptions.delete(deviceId);
+    }
   }
 
   /**
@@ -300,23 +449,14 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
       const key = registry.keyOf(deviceId);
       if (typeof key !== 'string' || key.length === 0) {
         dropDecisionSubscription(deviceId);
+        dropSubscriptionTopic(deviceId);
         continue;
       }
       // Ensure before publishing: a synchronous carrier may answer within this
       // call stack, and that decision must not be lost.
       ensureDecisionSubscription(deviceId);
+      ensureSubscriptionTopic(deviceId);
       transport.publish(topicFor('q', key), payload);
-      // The wake ping is deliberately separate from the question: the ntfy app
-      // can render a notification without ever seeing (or being able to read)
-      // the sealed payload. It carries no request id, no tool name and no reason.
-      if (wake) {
-        transport.publish(topicFor('p', key), wake.body, {
-          title: wake.title,
-          click: wake.click,
-          priority: wake.priority,
-          tags: wake.tags,
-        });
-      }
     }
   }
 
@@ -361,6 +501,7 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
     if (!host) throw new TypeError('createNtfyCarrier: start() is host mode only (pass a registry)');
     stop();
     ensureAllDecisionSubscriptions();
+    for (const deviceId of registry.pairedDevices()) ensureSubscriptionTopic(deviceId);
     return stop;
   }
 
@@ -394,6 +535,7 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
 
   return {
     publish,
+    notify,
     onDecision,
     start,
     stop,
@@ -401,7 +543,11 @@ export function createNtfyCarrier({ transport, registry, identity, ping } = {}) 
     respond,
     /** @returns {number} number of active topic subscriptions (both modes) */
     get subscriberCount() {
-      return subscriptions.size + decisionSubscriptions.size;
+      return subscriptions.size + decisionSubscriptions.size + subscriptionTopics.size;
+    },
+    /** @returns {number} number of devices with a stored push subscription */
+    get pushSubscriptionCount() {
+      return pushSubscriptions.size;
     },
     /** @returns {number} number of requests still awaiting a decision */
     get pendingCount() {

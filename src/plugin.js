@@ -28,10 +28,10 @@ export const inject = ['approval'];
  * @param {import('./types.js').CarrierContract | null} injectedCarrier
  * @param {{ baseUrl?: string } | null} ntfy
  * @param {import('./pairing.js').DeviceRegistry} registry
- * @param {{ ping?: boolean, approvalUrl?: string | null }} [notification]
+ * @param {{ ping?: boolean, approvalUrl?: string | null, push?: { publicKey: string, privateKey: string, subject?: string } | null }} [notification]
  * @returns {import('./types.js').CarrierContract}
  */
-function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approvalUrl = null } = {}) {
+function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approvalUrl = null, push = null } = {}) {
   if (injectedCarrier != null) {
     if (typeof injectedCarrier.publish !== 'function' || typeof injectedCarrier.onDecision !== 'function') {
       throw new TypeError('apply(ctx, config): config.carrier must expose publish() and onDecision()');
@@ -42,10 +42,16 @@ function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approval
     if (typeof ntfy !== 'object' || Array.isArray(ntfy)) {
       throw new TypeError('apply(ctx, config): config.ntfy must be an object like { baseUrl }');
     }
+    if (push != null) {
+      if (typeof push !== 'object' || typeof push.publicKey !== 'string' || typeof push.privateKey !== 'string') {
+        throw new TypeError('apply(ctx, config): config.push must be { publicKey, privateKey } (base64url)');
+      }
+    }
     return createNtfyCarrier({
       transport: createHttpTransport({ baseUrl: ntfy.baseUrl }),
       registry,
       ping: ping === false ? false : { click: approvalUrl ?? undefined },
+      push: push == null ? undefined : { vapid: { publicKey: push.publicKey, privateKey: push.privateKey }, subject: push.subject },
     });
   }
   return new InMemoryCarrier();
@@ -84,6 +90,7 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  *   carrier?: import('./types.js').CarrierContract,
  *   approvalUrl?: string,
  *   ping?: boolean,
+ *   push?: { publicKey: string, privateKey: string, subject?: string },
  * }} [config]
  *   `pairing` is a pre-provisioned identity (arrived out of band); when present it
  *   is registered and the carrier is started. With the in-memory/injected demo
@@ -130,6 +137,7 @@ export function apply(ctx, config = {}) {
     carrier: injectedCarrier = null,
     approvalUrl = null,
     ping = true,
+    push = null,
   } = config;
 
   // A disabled plugin stays out of the waterfall entirely.
@@ -137,7 +145,7 @@ export function apply(ctx, config = {}) {
 
   const registry = new DeviceRegistry();
   const decisionTtlMs = resolveDecisionTtlMs({ timeoutMs, ttlMs });
-  const carrier = resolveCarrier(injectedCarrier, ntfy, registry, { ping, approvalUrl });
+  const carrier = resolveCarrier(injectedCarrier, ntfy, registry, { ping, approvalUrl, push });
   const attached = new Map(); // deviceId -> detach
 
   /**

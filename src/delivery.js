@@ -312,6 +312,12 @@ export class InMemoryDelivery {
         // Each device gets its own sealed wire; the carrier never sees plaintext.
         for (const { deviceId, wire } of sealedByDevice) {
           this.#carrier.publish(wire, [deviceId]);
+          // The alert plane is deliberately fire-and-forget: a failed ping or push
+          // must never turn a deliverable question into a carrier error, because the
+          // owner can still answer from an open approver.
+          Promise.resolve()
+            .then(() => this.#carrier.notify?.(deviceId, question))
+            .catch(() => {});
         }
       } catch {
         // A throwing carrier/subscriber must fail closed without leaking the timer.

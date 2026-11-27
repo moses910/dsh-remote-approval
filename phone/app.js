@@ -12,7 +12,7 @@
  */
 
 import { openQuestion, signEnvelope, topicFor } from './crypto.js';
-import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl } from './urls.js';
+import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js';
 
 /** Where the out-of-band pairing payload is kept on this phone. */
 const STORAGE_KEY = 'dsh-ra-pairing-v1';
@@ -39,7 +39,7 @@ const el = {
 };
 
 /**
- * @typedef {{ baseUrl: string, deviceId: string, key: string }} Pairing
+ * @typedef {{ baseUrl: string, deviceId: string, key: string, vapidPublicKey?: string }} Pairing
  */
 
 /** @type {Pairing | null} */
@@ -104,15 +104,23 @@ function base64LooksValid(value) {
 /**
  * Decode unpadded base64url (what `scripts/pair.mjs` puts in a pairing link).
  * @param {string} value
- * @returns {string}
+ * @returns {Uint8Array}
  */
-function decodeBase64urlText(value) {
+function decodeBase64urlBytes(value) {
   const base64 = value.replace(/-/g, '+').replace(/_/g, '/');
   const padded = base64 + '='.repeat((4 - (base64.length % 4)) % 4);
   const binary = atob(padded);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return new TextDecoder().decode(bytes);
+  return bytes;
+}
+
+/**
+ * @param {string} value
+ * @returns {string}
+ */
+function decodeBase64urlText(value) {
+  return new TextDecoder().decode(decodeBase64urlBytes(value));
 }
 
 /**
@@ -167,6 +175,10 @@ function parsePairingPayload(text) {
   if (typeof baseUrl === 'string' && baseUrl.trim()) out.baseUrl = baseUrl.trim();
   if (typeof identity.deviceId === 'string' && identity.deviceId.trim()) out.deviceId = identity.deviceId.trim();
   if (typeof identity.key === 'string' && identity.key.trim()) out.key = identity.key.trim();
+  // The host's VAPID public key: what lets this device subscribe to its own push
+  // notifications. Optional, so a payload minted before push existed still pairs.
+  const vapidPublicKey = parsed.vapidPublicKey ?? parsed.vapid?.publicKey;
+  if (typeof vapidPublicKey === 'string' && vapidPublicKey.trim()) out.vapidPublicKey = vapidPublicKey.trim();
   return out;
 }
 
@@ -189,6 +201,7 @@ function readForm() {
     baseUrl: normalizeBaseUrl(fromPayload.baseUrl ?? el.baseUrl.value),
     deviceId,
     key,
+    ...(fromPayload.vapidPublicKey ? { vapidPublicKey: fromPayload.vapidPublicKey } : {}),
   };
 }
 
@@ -199,10 +212,15 @@ function loadPairing() {
     if (!raw) return null;
     const stored = JSON.parse(raw);
     if (!stored || typeof stored !== 'object') return null;
-    const { baseUrl, deviceId, key } = stored;
+    const { baseUrl, deviceId, key, vapidPublicKey } = stored;
     if (typeof baseUrl !== 'string' || typeof deviceId !== 'string' || typeof key !== 'string') return null;
     if (!base64LooksValid(key)) return null;
-    return { baseUrl: normalizeBaseUrl(baseUrl), deviceId, key };
+    return {
+      baseUrl: normalizeBaseUrl(baseUrl),
+      deviceId,
+      key,
+      ...(typeof vapidPublicKey === 'string' && base64LooksValid(vapidPublicKey) ? { vapidPublicKey } : {}),
+    };
   } catch {
     return null;
   }
@@ -500,6 +518,43 @@ async function decide(card, question, decision, buttons, outcome) {
 }
 
 // ---------------------------------------------------------------------------
+// Push notifications: the approver waking a locked phone by itself
+// ---------------------------------------------------------------------------
+
+/**
+ * Subscribe this browser to Web Push and publish the subscription to the host.
+ *
+ * The host cannot reach this device directly — there is no inbound server — so the
+ * subscription travels the same way decisions do: a POST to a secret-derived ntfy
+ * topic. It is republished on every load, which is what heals a stale endpoint after a
+ * reinstall or a browser update: the newest subscription simply replaces the stored one.
+ *
+ * @param {Pairing} p
+ * @returns {Promise<void>}
+ */
+async function subscribeToPush(p) {
+  if (typeof p.vapidPublicKey !== 'string' || p.vapidPublicKey.length === 0) return;
+  if (!('serviceWorker' in navigator) || !('PushManager' in globalThis)) return;
+
+  const registration = await navigator.serviceWorker.ready;
+  let subscription = await registration.pushManager.getSubscription();
+  if (!subscription) {
+    subscription = await registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey: decodeBase64urlBytes(p.vapidPublicKey),
+    });
+  }
+
+  const topic = await topicFor('s', p.key);
+  const response = await fetch(subscriptionPublishUrl(p.baseUrl, topic), {
+    method: 'POST',
+    headers: { 'Content-Type': 'text/plain;charset=UTF-8' },
+    body: JSON.stringify({ deviceId: p.deviceId, subscription: subscription.toJSON() }),
+  });
+  if (!response.ok) throw new Error(`the carrier answered ${response.status}`);
+}
+
+// ---------------------------------------------------------------------------
 // Wiring
 // ---------------------------------------------------------------------------
 
@@ -517,6 +572,11 @@ function adoptPairing(value) {
   el.forget.hidden = false;
   void connect().catch((error) => {
     setStatus(`Could not start listening: ${error?.message ?? error}`, 'error');
+  });
+  // Notifications are a bonus, never a precondition: a browser without push, a denied
+  // permission, or a flaky service worker must not stop the approver from working.
+  void subscribeToPush(value).catch((error) => {
+    console.warn('Push notifications unavailable (the approver still works while open):', error);
   });
 }
 
@@ -544,6 +604,11 @@ function pairingFromLocation() {
 
 el.form.addEventListener('submit', (event) => {
   event.preventDefault();
+  // Permission must be asked for inside the tap that submitted the form; after an
+  // await the browser no longer counts the gesture and silently refuses.
+  if ('Notification' in globalThis && Notification.permission === 'default') {
+    void Notification.requestPermission();
+  }
   let candidate;
   try {
     candidate = readForm();

@@ -9,13 +9,14 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
+import { createECDH, createHash, randomBytes } from 'node:crypto';
 
-import { topicFor, createNtfyCarrier, createHttpTransport, DEFAULT_PING_BODY, DEFAULT_PING_TITLE } from '../src/carrier-ntfy.js';
+import { topicFor, createNtfyCarrier, createHttpTransport, DEFAULT_PING_BODY, DEFAULT_PING_TITLE, notificationBody } from '../src/carrier-ntfy.js';
 import { InMemoryCarrier, InMemoryDelivery, PairedPhone } from '../src/delivery.js';
 import { DeviceRegistry } from '../src/pairing.js';
 import { createEnvelope, signEnvelope, verifyEnvelope } from '../src/decision.js';
 import { openQuestion, sealQuestion } from '../src/seal.js';
+import { generateVapidKeys } from '../src/webpush.js';
 import { withDeadline } from './helpers.js';
 
 const KEY = 'device-key-AKz9-secret-do-not-leak';
@@ -81,7 +82,7 @@ class FakeTransport {
 }
 
 // ---------------------------------------------------------------------------
-// Topic derivation (the phone — T6 — must mirror this exactly)
+// Topic derivation (the phone and T6 must mirror this exactly)
 // ---------------------------------------------------------------------------
 test('topicFor is deterministic and matches the documented formula', () => {
   const expected = `dsh-ra-q-${
@@ -507,7 +508,7 @@ test('createHttpTransport re-opens an ended NDJSON stream with bounded backoff u
 // ---------------------------------------------------------------------------
 // Wake ping: the ntfy app's OS notification, carrying no operation detail
 // ---------------------------------------------------------------------------
-test('a host publish with ping enabled posts a contentless notification to the ping topic', () => {
+test('a host publish with ping enabled posts a contentless notification to the ping topic', async () => {
   const registry = new DeviceRegistry();
   const device = registry.register({ deviceId: 'device-ping', key: KEY });
   const transport = new FakeTransport();
@@ -518,11 +519,20 @@ test('a host publish with ping enabled posts a contentless notification to the p
   });
 
   carrier.publish(sealQuestion(KEY, QUESTION), [device.deviceId]);
+  // The data plane and the alert plane are separate calls: publishing a sealed wire
+  // must not notify on its own, or delivery would have no say in what is announced.
+  assert.equal(
+    transport.published.filter(({ topic }) => topic === topicFor('p', KEY)).length,
+    0,
+    'publish() alone must not notify',
+  );
+
+  await carrier.notify(device.deviceId, QUESTION);
 
   const questionPosts = transport.published.filter(({ topic }) => topic === topicFor('q', KEY));
   const pingPosts = transport.published.filter(({ topic }) => topic === topicFor('p', KEY));
   assert.equal(questionPosts.length, 1, 'the sealed question still goes to the question topic');
-  assert.equal(pingPosts.length, 1, 'exactly one wake ping per question');
+  assert.equal(pingPosts.length, 1, 'exactly one wake ping per notification');
   assert.equal(pingPosts[0].payload, DEFAULT_PING_BODY);
   assert.equal(pingPosts[0].options.title, DEFAULT_PING_TITLE);
   assert.equal(pingPosts[0].options.click, 'https://approver.example.test/phone/');
@@ -536,13 +546,14 @@ test('a host publish with ping enabled posts a contentless notification to the p
   }
 });
 
-test('ping can be switched off, and phone mode refuses to own one', () => {
+test('ping can be switched off, and phone mode refuses to own one', async () => {
   const registry = new DeviceRegistry();
   const device = registry.register({ deviceId: 'device-quiet', key: KEY });
   const transport = new FakeTransport();
   const carrier = createNtfyCarrier({ transport, registry, ping: false });
 
   carrier.publish(sealQuestion(KEY, QUESTION), [device.deviceId]);
+  await carrier.notify(device.deviceId, QUESTION);
   assert.equal(
     transport.published.filter(({ topic }) => topic === topicFor('p', KEY)).length,
     0,
@@ -585,4 +596,94 @@ test('createHttpTransport forwards ntfy notification headers, and none for a bar
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+// ---------------------------------------------------------------------------
+// Alert plane: Web Push to the approver's own service worker
+// ---------------------------------------------------------------------------
+test('notificationBody shows the tool and justification without the DSH preamble', () => {
+  assert.equal(
+    notificationBody({ toolName: 'fs.write', reason: 'escalate sandbox to danger-full-access: write the release artifact' }),
+    'fs.write \u2014 write the release artifact',
+  );
+  assert.equal(notificationBody({ toolName: 'fs.write' }), 'fs.write');
+  assert.equal(notificationBody({}), '(tool not named)');
+  assert.equal(notificationBody(null), '(tool not named)');
+  const long = notificationBody({ toolName: 'shell', reason: 'escalate sandbox to danger-full-access: ' + 'x'.repeat(400) });
+  assert.ok(long.length <= 160, 'a lock-screen line must stay short');
+  assert.ok(long.endsWith('\u2026'), 'an over-long justification is elided, not cut mid-word silently');
+});
+
+test('a stored subscription turns notify() into one encrypted push, and nothing else', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-push', key: KEY });
+  const transport = new FakeTransport();
+  const vapid = generateVapidKeys();
+  const carrier = createNtfyCarrier({ transport, registry, ping: false, push: { vapid } });
+  carrier.start();
+
+  // Nothing published yet: notify must be a no-op, not an error.
+  const originalFetch = globalThis.fetch;
+  /** @type {{ url: string, init: RequestInit }[]} */
+  const pushes = [];
+  globalThis.fetch = async (url, init) => {
+    pushes.push({ url, init });
+    return new Response('', { status: 201 });
+  };
+  try {
+    await carrier.notify(device.deviceId, QUESTION);
+    assert.equal(pushes.length, 0, 'no subscription on file means no push');
+    assert.equal(carrier.pushSubscriptionCount, 0);
+
+    // The page publishes its subscription on topicFor('s').
+    const receiver = createECDH('prime256v1');
+    receiver.generateKeys();
+    transport.publish(
+      topicFor('s', KEY),
+      JSON.stringify({
+        deviceId: device.deviceId,
+        subscription: {
+          endpoint: 'https://push.example.test/push/abc',
+          keys: { p256dh: receiver.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') },
+        },
+      }),
+    );
+    assert.equal(carrier.pushSubscriptionCount, 1, 'the subscription is stored against the device');
+
+    await carrier.notify(device.deviceId, QUESTION);
+    assert.equal(pushes.length, 1, 'exactly one push per notification');
+    assert.equal(pushes[0].url, 'https://push.example.test/push/abc');
+    const headers = /** @type {Record<string, string>} */ (pushes[0].init.headers);
+    assert.equal(headers['Content-Encoding'], 'aes128gcm');
+    assert.match(String(headers.Authorization), /^vapid t=/);
+
+    // The push body is the encrypted record: the operation must not be readable in it.
+    const body = /** @type {Buffer} */ (pushes[0].init.body);
+    for (const secret of [QUESTION.toolName, 'danger-full-access', KEY]) {
+      assert.ok(!body.toString('latin1').includes(secret), `the push must not expose ${secret}`);
+    }
+    assert.ok(body.length > 86, 'the record carries the 86-octet header plus ciphertext');
+
+    // A push service that says the subscription is gone makes the carrier forget it.
+    globalThis.fetch = async () => new Response('gone', { status: 410 });
+    await carrier.notify(device.deviceId, QUESTION);
+    assert.equal(carrier.pushSubscriptionCount, 0, 'a 410 drops the dead subscription');
+  } finally {
+    globalThis.fetch = originalFetch;
+    carrier.stop();
+  }
+});
+
+test('a malformed subscription message is ignored rather than trusted', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-bad-sub', key: KEY });
+  const transport = new FakeTransport();
+  const carrier = createNtfyCarrier({ transport, registry, ping: false, push: { vapid: generateVapidKeys() } });
+  carrier.start();
+
+  transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/x' } }));
+  transport.publish(topicFor('s', KEY), 'not json at all');
+  transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/x', keys: { p256dh: 1 } } }));
+  assert.equal(carrier.pushSubscriptionCount, 0, 'an incomplete subscription must not be stored');
+  carrier.stop();
 });

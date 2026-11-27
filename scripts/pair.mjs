@@ -16,11 +16,12 @@
  */
 
 import { randomBytes, randomUUID } from 'node:crypto';
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { topicFor } from '../src/carrier-ntfy.js';
+import { generateVapidKeys } from '../src/webpush.js';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -69,13 +70,53 @@ function base64url(value) {
 const args = parseArgs(process.argv.slice(2));
 const ntfyBaseUrl = requireHttpUrl(args.ntfy ?? 'https://ntfy.sh', 'ntfy').replace(/\/+$/, '');
 const approverUrl = args.approver ? requireHttpUrl(args.approver, 'approver').replace(/#.*$/, '') : null;
-const deviceId = args.device ?? `phone-${randomUUID().slice(0, 8)}`;
-const key = randomBytes(32).toString('base64url');
+
+const outFile = join(ROOT, 'pairing.json');
+
+/** The pairing already on disk, if it is usable. @returns {{ deviceId: string, key: string, vapid?: { publicKey: string, privateKey: string } } | null} */
+function existingPairing() {
+  try {
+    const previous = JSON.parse(readFileSync(outFile, 'utf8'));
+    if (typeof previous?.deviceId === 'string' && typeof previous?.key === 'string') return previous;
+  } catch {
+    // No previous pairing, or an unreadable one: mint a fresh identity below.
+  }
+  return null;
+}
+
+/**
+ * Reuse the identity already on disk unless the caller asks for a new one.
+ *
+ * Re-running this script to pick up a new option must not silently unpair the phone:
+ * rotating the key invalidates every question and decision that device can verify, and
+ * the only symptom is an approver that sits there doing nothing. `--new` (or naming a
+ * different `--device`) is the explicit way to rotate.
+ */
+const previous = existingPairing();
+const mintNewIdentity = args.new === 'true' || (args.device !== undefined && args.device !== previous?.deviceId);
+const deviceId = mintNewIdentity ? args.device ?? `phone-${randomUUID().slice(0, 8)}` : previous.deviceId;
+const key = mintNewIdentity || !previous ? randomBytes(32).toString('base64url') : previous.key;
+
+/**
+ * Reuse the VAPID key pair already on disk when there is one.
+ *
+ * Rotating it would silently invalidate every push subscription already stored on a
+ * phone, and the phone would only recover the next time the page was opened — which is
+ * exactly when it does not need recovering.
+ */
+function existingVapidKeys() {
+  const vapid = previous?.vapid;
+  if (typeof vapid?.publicKey === 'string' && typeof vapid?.privateKey === 'string') return vapid;
+  return null;
+}
+
+const vapid = existingVapidKeys() ?? generateVapidKeys();
 
 const pairing = {
   deviceId,
   key,
   baseUrl: ntfyBaseUrl,
+  vapid,
   ...(approverUrl ? { approverUrl } : {}),
 };
 
@@ -84,6 +125,7 @@ const payload = {
   deviceId,
   key,
   baseUrl: ntfyBaseUrl,
+  vapidPublicKey: vapid.publicKey,
 };
 const pairingLink = approverUrl ? `${approverUrl}#pair=${base64url(JSON.stringify(payload))}` : null;
 
@@ -91,9 +133,9 @@ const topics = {
   question: topicFor('q', key),
   decision: topicFor('d', key),
   ping: topicFor('p', key),
+  subscription: topicFor('s', key),
 };
 
-const outFile = join(ROOT, 'pairing.json');
 writeFileSync(outFile, `${JSON.stringify(pairing, null, 2)}\n`, { encoding: 'utf8', mode: 0o600 });
 
 const config = [
@@ -111,6 +153,12 @@ const config = [
   '        ntfy:',
   `          baseUrl: ${ntfyBaseUrl}`,
   ...(approverUrl ? [`        approvalUrl: ${approverUrl}`] : []),
+  '        # Web Push: the approver notifies a locked phone by itself, with no',
+  '        # second app installed. Set ping: false once a push has arrived.',
+  '        push:',
+  `          publicKey: ${vapid.publicKey}`,
+  `          privateKey: ${vapid.privateKey}`,
+  '          subject: mailto:owner@localhost',
   '        pairing:',
   `          deviceId: ${deviceId}`,
   `          key: ${key}`,
@@ -158,4 +206,5 @@ say(line);
 say(`  question  ${topics.question}`);
 say(`  decision  ${topics.decision}`);
 say(`  ping      ${topics.ping}`);
+say(`  subscribe ${topics.subscription}`);
 say('');

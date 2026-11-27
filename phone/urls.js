@@ -54,6 +54,18 @@ export function decisionPublishUrl(baseUrl, topic) {
 }
 
 /**
+ * Where the page publishes its push subscription, so the host can reach this device
+ * without any inbound connection to it: `baseUrl + '/' + topicFor('s', key)`.
+ *
+ * @param {string} baseUrl
+ * @param {string} topic `topicFor('s', key)`
+ * @returns {string}
+ */
+export function subscriptionPublishUrl(baseUrl, topic) {
+  return `${trimmedBase(baseUrl)}/${checked(topic)}`;
+}
+
+/**
  * A one-shot read of the question topic's recent history, used when the page
  * opens: an ntfy `/json` stream only carries what is published *after* it is
  * attached, so a question that arrived while the app was closed (or while the
