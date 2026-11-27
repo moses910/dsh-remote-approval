@@ -82,6 +82,12 @@ Otherwise expand **Or paste the host pairing payload** on the page and paste the
 payload. Then paste the printed YAML into the profile patch and restart DSH. `--ntfy`
 and `--device` override the ntfy server and the device id if you need to.
 
+The page clears the pairing-key field once it is paired, and the status line reads
+**Listening as …** with a green dot — that, not a filled-in key, is the success state.
+To confirm the device end to end before involving DSH, run `npm run test-question`: it
+sends one harmless question that authorizes nothing and reports the decision it gets
+back.
+
 ## How you get notified
 
 The PWA itself has no background push. A live escalation appears in the page while it
@@ -107,6 +113,7 @@ paired page.
 | --- | --- | --- | --- |
 | Offline suite | `npm test` | 115/115 tests: routing and outcomes at the DSH approval seam, pairing and revocation, HMAC signatures, TTL and replay rejection, sealed questions (including the host deadline), the ntfy carrier and its wake ping over a stub transport, and the phone's WebCrypto byte-for-byte against the host's Node crypto. | Any real network: no real relay, browser, or phone is involved. |
 | Dry run over the real relay | `npm run e2e` (needs outbound HTTPS) | The full host -> real ntfy.sh -> `phone/crypto.js` -> host loop, headless: topics, sealing, signing, verification, a wake ping with no operation detail, and a single-use grant. | The DOM, a human tap, the PWA install, the ntfy mobile app, or a physical device. |
+| Your phone, without DSH | `npm run test-question` | That the device you paired can open a sealed question, render it, sign a decision, and have the host verify it — using the identity in `pairing.json`, with nothing granted that outlives the run. | DSH's own routing: the self-test question never touches the approval waterfall. |
 | Real page, real tap | `npm run ui-test` (needs Chrome; launches it and drives it) | The actual `phone/` page: pairing from a link, the live stream, the rendered tool + reason, the Approve tap, the signed POST, and `allowed-once` on the host. | Phone OS behaviour: home-screen install, storage on that device, the notification app. |
 | By hand in a browser | `npm run serve`, then open `http://localhost:8080` | The same page without any tooling, for looking at it. | Anything a scripted run would catch. |
 | Physical phone | Manual, against `https://moses910.github.io/dsh-remote-approval/phone/` | The whole chain from a pocket: ntfy app ping -> approver tap -> signed decision -> `allowed-once` on the host. | Nothing automated: this is the manual demo, not a regression test. |
