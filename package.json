@@ -28,6 +28,7 @@
     "ui-test": "node scripts/ui-test.mjs",
     "pair": "node scripts/pair.mjs",
     "test-question": "node scripts/test-question.mjs",
+    "test-ping": "node scripts/test-ping.mjs",
     "serve": "node scripts/serve-phone.mjs"
   },
   "devDependencies": {
