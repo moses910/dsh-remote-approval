@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Fire one wake ping — and nothing else.
+ * Fire one wake ping 鈥?and nothing else.
  *
  * This tests the only channel that can reach a locked phone: the ntfy mobile app
  * subscribed to `topicFor('p', key)`. It deliberately does *not* publish a sealed
@@ -50,6 +50,12 @@ function parseArgs(argv) {
 const args = parseArgs(process.argv.slice(2));
 const observeMs = Number(args.observe ?? 8_000);
 if (!Number.isFinite(observeMs) || observeMs <= 0) throw new Error('--observe must be a positive number of milliseconds');
+/**
+ * A distinguishable title, so a test ping can be told apart from the pings a real
+ * escalation sends 鈥?and from every other notification already on a lock screen.
+ * The default is exactly what production sends.
+ */
+const title = args.title ?? DEFAULT_PING_TITLE;
 
 const pairingFile = join(ROOT, 'pairing.json');
 if (!existsSync(pairingFile)) {
@@ -67,9 +73,9 @@ const topic = topicFor('p', pairing.key);
 const click = typeof pairing.approverUrl === 'string' ? pairing.approverUrl : undefined;
 
 process.stdout.write(`\nWake ping -> ${baseUrl}/${topic}\n`);
-process.stdout.write(`  title  ${DEFAULT_PING_TITLE}\n`);
+process.stdout.write(`  title  ${title}\n`);
 process.stdout.write(`  body   ${DEFAULT_PING_BODY}\n`);
-process.stdout.write(`  click  ${click ?? '(none — pair with --approver to set one)'}\n\n`);
+process.stdout.write(`  click  ${click ?? '(none 鈥?pair with --approver to set one)'}\n\n`);
 
 // Observe the topic ourselves, so a silent phone can be told apart from a ping that
 // never reached ntfy at all. Any listener can read this topic; it is only a doorbell.
@@ -94,7 +100,7 @@ await new Promise((resolveWait) => setTimeout(resolveWait, 1_500));
 
 const publisher = createHttpTransport({ baseUrl });
 const published = await publisher.publish(topic, DEFAULT_PING_BODY, {
-  title: DEFAULT_PING_TITLE,
+  title,
   click,
   priority: 'high',
   tags: ['warning'],
