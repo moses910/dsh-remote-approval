@@ -242,6 +242,16 @@ test('phone/ uses browser globals only (no Node-only imports, no DOM in crypto.j
   assert.ok(!/\b(document|window|localStorage|EventSource|fetch)\b/.test(urlsSource), 'urls.js must be DOM-free');
 });
 
+test('the pairing link carries fields it does not know about (the dropped-push-key bug)', async () => {
+  // Regression: pairingFromLocation rebuilt the pairing field by field, so the VAPID
+  // key in the link was silently dropped and notifications could never be enabled from
+  // a link — only by pasting the same JSON. Spreading the parsed payload is what keeps
+  // it, and any future field, intact.
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  const linkFn = app.slice(app.indexOf('function pairingFromLocation'));
+  assert.match(linkFn.slice(0, 1200), /\.\.\.linked,/, 'pairingFromLocation must spread the parsed payload');
+});
+
 test('the phone shell is self-contained and wired to the crypto module', async () => {
   const phoneFile = (name) => new URL(`../phone/${name}`, import.meta.url);
   const html = await readFile(phoneFile('index.html'), 'utf8');
