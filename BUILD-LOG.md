@@ -455,7 +455,7 @@ but it has not been flipped in a live browser yet (see *Still unverified*).
 
 ```
 node --test --test-isolation=none test/
-tests 169 | pass 169 | fail 0 | skipped 0 | duration ~3.4 s
+tests 171 | pass 171 | fail 0 | skipped 0 | duration ~3.4 s
 ```
 
 ### Field test (2026-11-29)
@@ -510,7 +510,23 @@ stream stays silent". `timeoutMs` was raised to 300 000 at the owner's request.
 same denied write + escalated retry produced `approval/asked` 17:48:42 and
 `approval/decided allowed-once` 17:49:47 — 65 s from request to a phone approval, and the
 command wrote and removed its test file. The away context was back in the model's
-runtime context ("until 18:47", "300 s"), confirming the prompt fix too.
+runtime context ("until 18:47", "300 s"), confirming the prompt fix too. A second run
+after the phone deployed build v7 repeated it: asked 17:56:21, allowed-once 17:57:41.
+
+**Notification follow-up (17:56 run):** that second run was approved but the phone
+showed only the in-app card — no push. The subscription topic is the same kind of
+long-lived stream that had gone quiet for decisions, so the host had no endpoint when it
+tried to notify and skipped silently. **Fix:** `notify()` now reads the retained
+subscription on demand when its map is empty, and on a `410` adopts a newer retained
+endpoint and retries once (`readPushSubscription`, coalesced across callers and
+version-guarded so a late history read cannot overwrite a newer live publication). Two
+carrier tests cover the empty-map and dead-endpoint paths; the live stream stays the
+fast path.
+
+**Notification latency (18:16–18:27):** a probe accepted by FCM at 18:16 displayed at
+18:18 — the push worked but was dozed by Samsung's battery policy. Setting *DSH Approval*
+and *Chrome* to **Unrestricted** and removing them from sleeping apps fixed it: the next
+real request (asked 18:27:14) was approved at 18:27:34, a 20 s round trip.
 
 ### Live evidence (installed locally, 2026-11-29)
 

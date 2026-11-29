@@ -105,13 +105,19 @@ on page load, because browsers only allow it from a user gesture. Once granted, 
 republishes its subscription on every load, which is what heals a stale endpoint after a
 reinstall or a cleared-data event.
 
-The host also reads the retained subscription when it starts, so a restarted host does
-not go silent until the phone happens to open the app again: the relay keeps recent
-messages, and the newest subscription on that topic is adopted at startup.
+The host also reads the retained subscription when it starts **and again on demand
+whenever it is about to notify**, so a restarted host — or a phone that republished
+while the live subscription stream was quiet — still gets its push. The relay keeps
+recent messages, and the newest subscription on that topic is used.
 
 If the page cannot offer notifications it says why instead of hiding the section: a
 pairing minted before push existed has no push key, an installed copy may be running an
 old build (the footer shows `build vN`), or the browser may have blocked the permission.
+
+On Android, the system's battery policy can delay a push by minutes even though the push
+service accepted it. If notifications arrive late or not at all, set both the browser and
+the installed approver to **Unrestricted** in the app's battery settings, and remove them
+from any "sleeping apps" list; the delay disappears.
 
 Two other paths still matter:
 
@@ -172,7 +178,7 @@ package the running DSH installation resolves.
 
 | Layer | Run | Proves | Cannot prove |
 | --- | --- | --- | --- |
-| Offline suite | `npm install`, then `npm test` | 169/169 tests: routing and outcomes at the DSH approval seam, the away switch (input parsing, expiry, persistence, and the Settings-config schema), pairing and revocation, HMAC signatures, TTL and replay rejection, sealed questions (including the host deadline), the ntfy carrier and its wake ping over a stub transport, and the phone's WebCrypto byte-for-byte against the host's Node crypto. | Any real network: no real relay, browser, or phone is involved — the Settings row is not exercised here. |
+| Offline suite | `npm install`, then `npm test` | 171/171 tests: routing and outcomes at the DSH approval seam, the away switch (input parsing, expiry, persistence, and the Settings-config schema), pairing and revocation, HMAC signatures, TTL and replay rejection, sealed questions (including the host deadline), the ntfy carrier and its wake ping over a stub transport, and the phone's WebCrypto byte-for-byte against the host's Node crypto. | Any real network: no real relay, browser, or phone is involved — the Settings row is not exercised here. |
 | Dry run over the real relay | `npm run e2e` (needs outbound HTTPS) | The full host -> real ntfy.sh -> `phone/crypto.js` -> host loop, headless: topics, sealing, signing, verification, a wake ping with no operation detail, and a single-use grant. | The DOM, a human tap, the PWA install, the ntfy mobile app, or a physical device. |
 | Your phone, without DSH | `npm run test-question` | That the device you paired can open a sealed question, render it, sign a decision, and have the host verify it — using the identity in `pairing.json`, with nothing granted that outlives the run. | DSH's own routing: the self-test question never touches the approval waterfall. |
 | Real page, real tap | `npm run ui-test` (needs Chrome; launches it and drives it) | The actual `phone/` page: pairing from a link, the live stream, the rendered tool + reason, the Approve tap, the signed POST, and `allowed-once` on the host. | Phone OS behaviour: home-screen install, storage on that device, the notification app. |

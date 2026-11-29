@@ -239,6 +239,10 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
   const decisionSubscriptions = new Map();
   /** Push subscriptions by deviceId, published by each page on `topicFor('s')`. @type {Map<string, { endpoint: string, keys: { p256dh: string, auth: string } }>} */
   const pushSubscriptions = new Map();
+  /** Bumped whenever a subscription is stored, so a late history read cannot overwrite a newer live one. @type {Map<string, number>} */
+  const pushVersions = new Map();
+  /** In-flight subscription reads per device, so notify() and start() share one. @type {Map<string, Promise<unknown>>} */
+  const pushReads = new Map();
   /** Per-device subscription-topic listeners, keyed like the decision ones. @type {Map<string, { key: string, off: () => void }>} */
   const subscriptionTopics = new Map();
   /** Polling fallback while a decision is pending; a stale stream must not lose one. @type {ReturnType<typeof setInterval> | null} */
@@ -412,7 +416,42 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
       endpoint: candidate.endpoint,
       keys: { p256dh: candidate.keys.p256dh, auth: candidate.keys.auth },
     });
+    pushVersions.set(deviceId, (pushVersions.get(deviceId) ?? 0) + 1);
     return true;
+  }
+
+  /**
+   * Host: read the newest subscription retained on the device's subscription
+   * topic. The live listener is the fast path, but the same relay stream that can
+   * go quiet for decisions can go quiet here too, so a notification must never
+   * depend on it alone. Concurrent callers share one read.
+   * @param {string} deviceId
+   * @param {string} key
+   * @returns {Promise<{ endpoint: string, keys: { p256dh: string, auth: string } } | null>}
+   */
+  function readPushSubscription(deviceId, key) {
+    const running = pushReads.get(deviceId);
+    if (running) return /** @type {Promise<any>} */ (running);
+    if (typeof transport.read !== 'function') return Promise.resolve(pushSubscriptions.get(deviceId) ?? null);
+
+    const versionAtStart = pushVersions.get(deviceId) ?? 0;
+    const read = Promise.resolve()
+      .then(() => transport.read(topicFor('s', key), { since: '12h' }))
+      .then((events) => {
+        // A live publication after this read began is newer than any history.
+        if ((pushVersions.get(deviceId) ?? 0) === versionAtStart) {
+          for (let index = events.length - 1; index >= 0; index -= 1) {
+            if (adoptSubscription(deviceId, events[index])) break;
+          }
+        }
+        return pushSubscriptions.get(deviceId) ?? null;
+      })
+      .catch(() => pushSubscriptions.get(deviceId) ?? null)
+      .finally(() => {
+        pushReads.delete(deviceId);
+      });
+    pushReads.set(deviceId, read);
+    return read;
   }
 
   /**
@@ -436,24 +475,12 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     if (current) dropSubscriptionTopic(deviceId);
 
     const subscriptionTopic = topicFor('s', key);
-    let live = false;
     const unsubscribe = transport.subscribe(subscriptionTopic, (message) => {
-      if (adoptSubscription(deviceId, message)) live = true;
+      adoptSubscription(deviceId, message);
     });
-
-    if (typeof transport.read === 'function') {
-      // Best effort: the live listener stays the source of truth, and a live
-      // publication always wins over history.
-      Promise.resolve()
-        .then(() => transport.read(subscriptionTopic, { since: '12h' }))
-        .then((events) => {
-          if (live) return;
-          for (let index = events.length - 1; index >= 0; index -= 1) {
-            if (adoptSubscription(deviceId, events[index])) break;
-          }
-        })
-        .catch(() => {});
-    }
+    // Adopt the newest retained publication: a restarted host starts with an
+    // empty map, and the phone only republishes when its page loads.
+    void readPushSubscription(deviceId, key);
 
     let active = true;
     const off = () => {
@@ -505,25 +532,41 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     }
 
     if (!push) return;
-    const subscription = pushSubscriptions.get(deviceId);
+    let subscription = pushSubscriptions.get(deviceId);
+    if (!subscription) {
+      // The startup backfill may have run before the page published, or the live
+      // stream may be quiet; read the retained endpoint now instead of skipping.
+      subscription = await readPushSubscription(deviceId, key);
+    }
     if (!subscription) return;
 
-    const sent = await sendPush({
-      subscription,
-      // Encrypted end to end to this device's push keys: the push service carries it
-      // but cannot read it. What the lock screen shows is the owner's choice.
-      payload: JSON.stringify({
-        title: DEFAULT_PING_TITLE,
-        body: notificationBody(question),
-        requestId: question?.requestId,
-        url: wake?.click,
-      }),
-      vapid: push.vapid,
-      subject: push.subject,
+    const payload = JSON.stringify({
+      title: DEFAULT_PING_TITLE,
+      body: notificationBody(question),
+      requestId: question?.requestId,
+      url: wake?.click,
     });
+    const send = (target) =>
+      sendPush({
+        subscription: target,
+        // Encrypted end to end to this device's push keys: the push service carries it
+        // but cannot read it. What the lock screen shows is the owner's choice.
+        payload,
+        vapid: push.vapid,
+        subject: push.subject,
+      });
+
+    let sent = await send(subscription);
     if (sent.gone) {
-      // The browser dropped this subscription (uninstalled, cleared, expired).
+      // The browser dropped this endpoint (uninstalled, cleared, expired). Adopt a
+      // newer retained one and retry once, rather than going silent until a restart.
       pushSubscriptions.delete(deviceId);
+      const refreshed = await readPushSubscription(deviceId, key);
+      if (refreshed && refreshed.endpoint !== subscription.endpoint) {
+        subscription = refreshed;
+        sent = await send(subscription);
+      }
+      if (sent.gone) pushSubscriptions.delete(deviceId);
     }
   }
 

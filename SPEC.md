@@ -8,7 +8,7 @@ A DSH host plugin that joins DSH's existing approval mechanism as a **phone answ
 
 ## Delivery status (built)
 
-All slices are implemented and verified: **169/169 tests green**, offline
+All slices are implemented and verified: **171/171 tests green**, offline
 (`node --test --test-isolation=none test/`).
 
 - **Host plugin** joins `approval/request` (prepended), routes only sandbox

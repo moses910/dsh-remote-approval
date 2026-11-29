@@ -715,6 +715,94 @@ test('a decision already on the relay is accepted even when the stream stays sil
   carrier.stop();
 });
 
+test('notify reads a retained subscription when the live topic stayed silent', async () => {
+  // The bug this guards: the host learns subscriptions only from the live topic
+  // stream. If that stream is quiet (the same failure that lost decisions), a
+  // question raised before the next page load produced no notification at all.
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-late-sub', key: KEY });
+  const transport = new FakeTransport();
+  transport.subscribe = () => () => {};
+
+  const carrier = createNtfyCarrier({ transport, registry, ping: false, push: { vapid: generateVapidKeys() } });
+  const originalFetch = globalThis.fetch;
+  const pushes = [];
+  globalThis.fetch = async (url, init) => {
+    pushes.push({ url, init });
+    return new Response('', { status: 201 });
+  };
+  try {
+    carrier.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(carrier.pushSubscriptionCount, 0, 'nothing retained yet');
+
+    const receiver = createECDH('prime256v1');
+    receiver.generateKeys();
+    transport.publish(
+      topicFor('s', KEY),
+      JSON.stringify({
+        subscription: {
+          endpoint: 'https://push.example.test/late',
+          keys: { p256dh: receiver.getPublicKey().toString('base64url'), auth: randomBytes(16).toString('base64url') },
+        },
+      }),
+    );
+    assert.equal(carrier.pushSubscriptionCount, 0, 'the silent stream learns nothing');
+
+    await carrier.notify(device.deviceId, QUESTION);
+    assert.equal(pushes.length, 1, 'notify reads the retained endpoint instead of skipping');
+    assert.equal(pushes[0].url, 'https://push.example.test/late');
+  } finally {
+    globalThis.fetch = originalFetch;
+    carrier.stop();
+  }
+});
+
+test('a dead endpoint is replaced from retained history and retried once', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-dead-sub', key: KEY });
+  const transport = new FakeTransport();
+  transport.subscribe = () => () => {};
+  const receiver = createECDH('prime256v1');
+  receiver.generateKeys();
+  const keys = {
+    p256dh: receiver.getPublicKey().toString('base64url'),
+    auth: randomBytes(16).toString('base64url'),
+  };
+
+  // The dead endpoint is what the host starts with; the fresh one arrives later
+  // while the live stream is silent, so only history can reveal it.
+  transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/dead', keys } }));
+
+  const carrier = createNtfyCarrier({ transport, registry, ping: false, push: { vapid: generateVapidKeys() } });
+  const originalFetch = globalThis.fetch;
+  const pushes = [];
+  globalThis.fetch = async (url, init) => {
+    pushes.push({ url, init });
+    return url === 'https://push.example.test/dead'
+      ? new Response('gone', { status: 410 })
+      : new Response('', { status: 201 });
+  };
+  try {
+    carrier.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(carrier.pushSubscriptionCount, 1);
+
+    transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/fresh', keys } }));
+
+    await carrier.notify(device.deviceId, QUESTION);
+    assert.deepEqual(
+      pushes.map((push) => push.url),
+      ['https://push.example.test/dead', 'https://push.example.test/fresh'],
+      'one retry against the newer retained endpoint',
+    );
+    assert.equal(carrier.pushSubscriptionCount, 1, 'the fresh endpoint is kept');
+  } finally {
+    globalThis.fetch = originalFetch;
+    carrier.stop();
+  }
+});
+
 test('a restarted host adopts the newest subscription already on the topic', async () => {
   // The bug this guards: a host reload starts with an empty push map, so a
   // request raised before the phone page reloads produces no notification at
