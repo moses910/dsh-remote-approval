@@ -1,8 +1,14 @@
 # DSH loader patch for the remote-approval bundle (T5: ntfy carrier; T6: phone PWA).
-# Safe default: `armed: false` means nothing routes to the phone until the owner
-# arms remote approval. Pairing is out-of-band: a real deployment supplies the
-# `pairing` identity from the QR/out-of-band flow; `phoneBehavior: approve` is the
-# T2 PairedPhone stand-in so the demo can grant a paired device.
+# Away mode is the live switch: `away` + `awayUntil` are volatile Config fields,
+# so `/away`, `/back`, the Settings → General row, or `ctx.settings.update()`
+# change them in the running plugin without a restart. `awayUntil` is epoch
+# milliseconds; 0 means no deadline. A stale `away: true` whose deadline passed
+# is treated as off and persisted closed on the next load.
+# `armed` is the legacy static seed, used only when `away` has never been
+# written; it keeps an existing profile behaving as before the upgrade.
+# Pairing is out-of-band: a real deployment supplies the `pairing` identity from
+# the QR/out-of-band flow; `phoneBehavior: approve` is the T2 PairedPhone
+# stand-in so the demo can grant a paired device.
 # Real phone delivery: add `ntfy: { baseUrl: https://ntfy.sh }` (the plugin then
 # builds + starts the ntfy carrier) or `carrier: <injected carrier>`; without
 # either, the offline InMemoryCarrier stays in place.
@@ -14,5 +20,7 @@
       config:
         enabled: true
         armed: false
+        away: false
+        awayUntil: 0
         timeoutMs: 60000
         phoneBehavior: approve

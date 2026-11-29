@@ -16,7 +16,9 @@ import { DeviceRegistry } from './pairing.js';
 import { AcceptedDecisions } from './ledger.js';
 import { DEFAULT_MAX_SKEW_MS } from './decision.js';
 import { createPhoneAnswerer } from './answerer.js';
-import { createHttpTransport, createNtfyCarrier } from './carrier-ntfy.js';
+import { createNtfyCarrier, createHttpTransport } from './carrier-ntfy.js';
+import { AwayState, formatAwayUntil } from './away.js';
+import { createAwayCommands } from './commands.js';
 
 export const inject = ['approval'];
 
@@ -42,17 +44,26 @@ function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approval
     if (typeof ntfy !== 'object' || Array.isArray(ntfy)) {
       throw new TypeError('apply(ctx, config): config.ntfy must be an object like { baseUrl }');
     }
-    if (push != null) {
-      if (typeof push !== 'object' || typeof push.publicKey !== 'string' || typeof push.privateKey !== 'string') {
+    // A declared Config schema resolves an absent optional object to `{}`. An
+    // empty object is "no relay configured"; a non-empty one without an address
+    // is a typo, and silently falling back to the offline carrier would make the
+    // phone stop receiving questions without saying why.
+    const configured = Object.keys(ntfy).length > 0;
+    if (configured && (typeof ntfy.baseUrl !== 'string' || ntfy.baseUrl.length === 0)) {
+      throw new TypeError('apply(ctx, config): config.ntfy.baseUrl must be a non-empty string');
+    }
+    if (configured) {
+      const pushConfigured = push != null && Object.keys(push).length > 0;
+      if (pushConfigured && (typeof push.publicKey !== 'string' || typeof push.privateKey !== 'string')) {
         throw new TypeError('apply(ctx, config): config.push must be { publicKey, privateKey } (base64url)');
       }
+      return createNtfyCarrier({
+        transport: createHttpTransport({ baseUrl: ntfy.baseUrl }),
+        registry,
+        ping: ping === false ? false : { click: approvalUrl ?? undefined },
+        push: pushConfigured ? { vapid: { publicKey: push.publicKey, privateKey: push.privateKey }, subject: push.subject } : undefined,
+      });
     }
-    return createNtfyCarrier({
-      transport: createHttpTransport({ baseUrl: ntfy.baseUrl }),
-      registry,
-      ping: ping === false ? false : { click: approvalUrl ?? undefined },
-      push: push == null ? undefined : { vapid: { publicKey: push.publicKey, privateKey: push.privateKey }, subject: push.subject },
-    });
   }
   return new InMemoryCarrier();
 }
@@ -82,6 +93,8 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  * @param {{
  *   enabled?: boolean,
  *   armed?: boolean,
+ *   away?: boolean | { get: () => unknown },
+ *   awayUntil?: number | { get: () => unknown },
  *   timeoutMs?: number,
  *   ttlMs?: number,
  *   pairing?: { deviceId: string, key: string },
@@ -107,9 +120,18 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  *   `approvalUrl` is the approver page (the phone PWA) the ntfy notification
  *   should open; `ping: false` suppresses that wake notification entirely.
  *   `ttlMs` defaults to `timeoutMs + 5s` (see `resolveDecisionTtlMs`).
- * @param {{ on: (event: string, listener: import('./types.js').ApprovalAnswerer, options?: { prepend?: boolean }) => (() => void) | { dispose: () => void } }} ctx
- *   The Cordis context, of which only `ctx.on` is used. `inject` ensures
- *   `approval` is present in the real DSH runtime.
+ *   `away`/`awayUntil` may arrive as live volatile references from a declared
+ *   Config schema; a plain boolean/number keeps the offline and test path.
+ * @param {{
+ *   on: (event: string, listener: import('./types.js').ApprovalAnswerer, options?: { prepend?: boolean }) => (() => void) | { dispose: () => void },
+ *   get?: (name: string) => unknown,
+ *   inject?: (deps: string[], callback: (scope: any) => void) => (() => void),
+ *   fiber?: { entry?: { options?: { id?: string } } },
+ * }} ctx
+ *   The Cordis context. `ctx.on` registers the answerer; `ctx.get`/`ctx.inject`
+ *   reach the optional `settings`, `commands`, and `systemPrompt` services (the
+ *   plugin still loads without them), and `ctx.fiber.entry` supplies the profile
+ *   entry id used as the settings namespace.
  * @returns {((() => void) & {
  *   pair: () => { deviceId: string, key: string },
  *   register: (identity: { deviceId: string, key: string }) => { deviceId: string, key: string },
@@ -118,6 +140,10 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  *   revokeAll: () => void,
  *   isPaired: (deviceId: string) => boolean,
  *   pairedDevices: () => string[],
+ *   away: () => { on: boolean, until: number },
+ *   setAway: (untilMs?: number) => Promise<{ on: boolean, until: number, persisted: boolean }>,
+ *   back: () => Promise<{ on: false, until: 0, persisted: boolean }>,
+ *   persistAway: (next?: { on: boolean, until: number }) => Promise<boolean>,
  * })}
  */
 export function apply(ctx, config = {}) {
@@ -142,6 +168,114 @@ export function apply(ctx, config = {}) {
 
   // A disabled plugin stays out of the waterfall entirely.
   if (!enabled) return () => {};
+
+  // -------------------------------------------------------------------------
+  // Away mode: the owner has stepped away and answers escalations on the
+  // phone. The state is seeded from Config, kept live by loader volatile
+  // updates, and persisted back through the settings service so it survives a
+  // restart. `armed` is the legacy static seed, used only until `away` is
+  // written for the first time.
+  // -------------------------------------------------------------------------
+  /** Read a Config field that may be a live volatile reference or a plain value. */
+  const readConfig = (value, fallback) => {
+    if (value && typeof value.get === 'function') {
+      const live = value.get();
+      return live === undefined ? fallback : live;
+    }
+    return value === undefined ? fallback : value;
+  };
+  const isVolatileRef = (value) => Boolean(value) && typeof value.get === 'function';
+
+  const away = new AwayState();
+  const seedAway = () => {
+    const rawAway = readConfig(config.away, undefined);
+    const rawUntil = readConfig(config.awayUntil, 0);
+    return away.sync(rawAway === undefined ? Boolean(armed) : Boolean(rawAway), rawUntil);
+  };
+  const seeded = seedAway();
+
+  // Declared early: the away handlers run from timers, config commits, and the
+  // model context, all of which may outlive an explicit dispose() call.
+  let disposed = false;
+
+  const entryId = () => ctx.fiber?.entry?.options?.id;
+  const settingsService = () => (typeof ctx.get === 'function' ? ctx.get('settings') : undefined);
+
+  /**
+   * Write the current away state into the profile's settings document. A
+   * refusal is reported to the caller (the command says so) but never breaks an
+   * approval path. Refused after dispose.
+   * @param {{ on: boolean, until: number }} [next]
+   * @returns {Promise<boolean>}
+   */
+  async function persistAway(next = { on: away.on, until: away.until }) {
+    if (disposed) return false;
+    const settings = settingsService();
+    const id = entryId();
+    if (!settings || typeof settings.update !== 'function' || !id) return false;
+    try {
+      await settings.update(id, { away: next.on, awayUntil: next.until });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /** The model-visible line while the owner is away; empty otherwise. */
+  function awayContextText() {
+    if (!away.on) return '';
+    const until = formatAwayUntil(away.until, Date.now());
+    const window = away.until === 0 ? until : `until ${until}`;
+    const seconds = Math.round(timeoutMs / 1000);
+    return `The owner is away from this computer ${window}. Sandbox escalations are answered on their paired phone; a tap may take up to ${seconds} s, after which the operation is denied. Do not assume a desktop approval prompt will appear.`;
+  }
+
+  let promptService = null;
+  let awayContextDisposer = null;
+  /**
+   * Adopt the systemPrompt service from the plugin's own context. Registration is
+   * retried on the next state change when the service activates later, and it
+   * must happen on this context: an injected child scope is not the scope that
+   * renders the agent prompt.
+   * @returns {boolean} whether the service is now available
+   */
+  function adoptPromptService() {
+    const prompt = typeof ctx.get === 'function' ? ctx.get('systemPrompt') : undefined;
+    if (!prompt || typeof prompt.context !== 'function') return false;
+    promptService = prompt;
+    return true;
+  }
+
+  /** Keep one runtime-context registration while away, and none while back. */
+  function syncAwayContext() {
+    if (disposed) return;
+    if (promptService === null && !adoptPromptService()) return;
+    if (away.on && awayContextDisposer === null) {
+      awayContextDisposer = promptService.context({
+        name: 'remote-approval:away',
+        order: 150,
+        text: awayContextText,
+      });
+    } else if (!away.on && awayContextDisposer !== null) {
+      awayContextDisposer();
+      awayContextDisposer = null;
+    }
+  }
+
+  const attachSystemPrompt = () => {
+    if (adoptPromptService()) syncAwayContext();
+  };
+
+  const applyAway = (state) => {
+    if (disposed) return;
+    if (state.on) delivery.arm();
+    else delivery.disarm();
+    // A deadline that passed while running is persisted once, so a fresh read
+    // (Settings, the phone, a restart) sees the closed state rather than a stale
+    // open one.
+    if (state.expired) void persistAway({ on: false, until: 0 });
+    syncAwayContext();
+  };
 
   const registry = new DeviceRegistry();
   const decisionTtlMs = resolveDecisionTtlMs({ timeoutMs, ttlMs });
@@ -183,8 +317,9 @@ export function apply(ctx, config = {}) {
 
   // A pre-provisioned identity (arrived out of band) is adopted as-is; the key is
   // never put on the carrier. Without one the registry stays empty and delivery
-  // fails closed.
-  if (pairing) {
+  // fails closed. A declared Config schema resolves an absent optional object to
+  // `{}`, so require the two identity fields rather than the object itself.
+  if (pairing?.deviceId && pairing?.key) {
     const identity = registry.register({ deviceId: pairing.deviceId, key: pairing.key });
     startCarrier();
     // The scripted stand-in answers on the same carrier instance, which only the
@@ -196,17 +331,87 @@ export function apply(ctx, config = {}) {
 
   const ledger = new AcceptedDecisions();
   const delivery = new InMemoryDelivery({ carrier, registry, ledger, ttlMs: decisionTtlMs });
-  if (armed) delivery.arm();
+  if (away.on) delivery.arm();
+  away.onChange(applyAway);
 
   const phoneAnswerer = createPhoneAnswerer({ delivery, timeoutMs });
   // Prepend so an armed escalation reaches the phone before the local UI answerer.
   const off = ctx.on('approval/request', phoneAnswerer, { prepend: true });
 
-  let disposed = false;
+  // A committed settings write (Settings row, `/away`, or a profile edit)
+  // arrives as a volatile update; adopt it without remounting the plugin. The
+  // listener is captured so dispose() can remove it instead of leaving a torn
+  // down plugin that re-arms on the next commit.
+  let offVolatile = null;
+  if (isVolatileRef(config.away) || isVolatileRef(config.awayUntil)) {
+    offVolatile = ctx.on('loader/volatile-update', () => {
+      if (disposed) return;
+      const outcome = seedAway();
+      // `sync` announces a change (applyAway persists expiry); it does not
+      // announce an already-stale value that changed nothing, so persist that
+      // case here instead of writing twice.
+      if (outcome.expired && !outcome.changed) void persistAway({ on: false, until: 0 });
+      syncAwayContext();
+    });
+  }
+
+  // The first read may already be stale (`away: true` from a previous run whose
+  // deadline has passed); persist the closed state once so every surface agrees.
+  // A legacy-seeded profile needs no write: `armed` is volatile too, so the row
+  // reads it and shows the live routing state without touching the profile.
+  if (seeded.expired) void persistAway({ on: false, until: 0 });
+  syncAwayContext();
+
+  // The model context and the commands are optional services. The immediate
+  // attempt uses the plugin's own context (the one that renders prompts); the
+  // inject child only serves as a wake-up for a service that activates later.
+  let offPromptScope = null;
+  attachSystemPrompt();
+  if (typeof ctx.inject === 'function') {
+    offPromptScope = ctx.inject(['systemPrompt'], attachSystemPrompt);
+  }
+
+  // /away and /back: the human-initiated switch.
+  const commandDisposers = [];
+  let commandsRegistered = false;
+  const registerCommands = () => {
+    if (commandsRegistered) return;
+    const commands = typeof ctx.get === 'function' ? ctx.get('commands') : undefined;
+    if (!commands || typeof commands.register !== 'function') return;
+    const definitions = createAwayCommands({
+      away,
+      persist: persistAway,
+      describeTarget: () => registry.pairedDevices()[0] ?? 'no paired phone',
+      pairedDevices: () => registry.pairedDevices(),
+      timeoutMs,
+    });
+    commandsRegistered = true;
+    for (const definition of definitions) {
+      const disposer = commands.register(definition);
+      if (typeof disposer === 'function') commandDisposers.push(disposer);
+      else if (disposer && typeof disposer.dispose === 'function') commandDisposers.push(() => disposer.dispose());
+    }
+  };
+  let offCommandsScope = null;
+  registerCommands();
+  if (typeof ctx.inject === 'function') {
+    offCommandsScope = ctx.inject(['commands'], registerCommands);
+  }
+
   function dispose() {
     if (disposed) return;
     disposed = true;
     delivery.disarm();
+    if (awayContextDisposer !== null) {
+      awayContextDisposer();
+      awayContextDisposer = null;
+    }
+    if (typeof offVolatile === 'function') offVolatile();
+    else if (offVolatile && typeof offVolatile.dispose === 'function') offVolatile.dispose();
+    if (typeof offPromptScope === 'function') offPromptScope();
+    if (typeof offCommandsScope === 'function') offCommandsScope();
+    while (commandDisposers.length > 0) commandDisposers.pop()();
+    away.dispose();
     for (const deviceId of [...attached.keys()]) detachDevice(deviceId);
     // Close inbound carrier streams (ntfy decision subscriptions) after the
     // phones are detached, so nothing is delivered into a torn-down plugin.
@@ -216,7 +421,7 @@ export function apply(ctx, config = {}) {
   }
 
   // The returned cleanup doubles as the pairing control surface (it stays
-  // callable as a disposer), so pair/revoke are reachable at runtime.
+  // callable as a disposer), so pair/revoke and away are reachable at runtime.
   return Object.assign(dispose, {
     pair: () => {
       const identity = registry.pair();
@@ -233,5 +438,23 @@ export function apply(ctx, config = {}) {
     revokeAll,
     isPaired: (deviceId) => registry.isPaired(deviceId),
     pairedDevices: () => registry.pairedDevices(),
+    /** @returns {{ on: boolean, until: number }} the current away state */
+    away: () => ({ on: away.on, until: away.until }),
+    /**
+     * Turn away mode on for a deadline (epoch ms; 0 = no deadline).
+     * @param {number} [untilMs]
+     */
+    setAway: async (untilMs = 0) => {
+      away.arm(untilMs);
+      const persisted = await persistAway({ on: true, until: away.until });
+      return { on: away.on, until: away.until, persisted };
+    },
+    /** Turn away mode off; escalations prompt on this computer again. */
+    back: async () => {
+      away.disarm();
+      const persisted = await persistAway({ on: false, until: 0 });
+      return { on: false, until: 0, persisted };
+    },
+    persistAway,
   });
 }

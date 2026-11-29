@@ -37,6 +37,8 @@ class FakeTransport {
   #topics = new Map();
   /** Every payload the carrier handed the transport, in order. @type {{ topic: string, payload: string, options?: Record<string, unknown> }[]} */
   published = [];
+  /** Retained messages per topic, as ntfy keeps them for a later poll. @type {Map<string, string[]>} */
+  #history = new Map();
   /** Deliver ntfy's `{ event: 'message', message }` shape instead of the raw string. */
   eventShape;
 
@@ -67,10 +69,22 @@ class FakeTransport {
     // `options` carries ntfy notification headers; keep the recorded shape
     // identical to before when a publish has none (question/decision posts).
     this.published.push(options === undefined ? { topic, payload } : { topic, payload, options });
+    const history = this.#history.get(topic);
+    if (history) history.push(payload);
+    else this.#history.set(topic, [payload]);
     const handlers = this.#topics.get(topic);
     if (!handlers) return;
     const delivered = this.eventShape ? { event: 'message', topic, message: payload } : payload;
     for (const handler of [...handlers]) handler(delivered);
+  }
+
+  /**
+   * ntfy's poll view of one topic: retained messages, oldest first.
+   * @param {string} topic
+   * @returns {Promise<Array<{ event: string, topic: string, message: string }>>}
+   */
+  async read(topic) {
+    return (this.#history.get(topic) ?? []).map((message) => ({ event: 'message', topic, message }));
   }
 
   /** @returns {number} total subscriptions across all topics */
@@ -668,6 +682,70 @@ test('a stored subscription turns notify() into one encrypted push, and nothing 
     globalThis.fetch = async () => new Response('gone', { status: 410 });
     await carrier.notify(device.deviceId, QUESTION);
     assert.equal(carrier.pushSubscriptionCount, 0, 'a 410 drops the dead subscription');
+  } finally {
+    globalThis.fetch = originalFetch;
+    carrier.stop();
+  }
+});
+
+test('a decision already on the relay is accepted even when the stream stays silent', async () => {
+  // The bug this guards: a long-lived NDJSON stream can stop delivering without
+  // erroring, so a valid decision sat on the relay while the host timed out.
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-poll', key: KEY });
+  const transport = new FakeTransport();
+  // Simulate the dead stream: subscription callbacks never fire, history still reads.
+  transport.subscribe = () => () => {};
+
+  const carrier = createNtfyCarrier({ transport, registry, pin: undefined, ping: false });
+  const delivery = new InMemoryDelivery({ carrier, registry, ttlMs: 30_000 });
+  delivery.arm();
+  carrier.start();
+
+  const requestId = 'poll-1';
+  const envelope = signEnvelope(KEY, createEnvelope({ requestId, decision: 'approve' }));
+  transport.publish(topicFor('d', KEY), JSON.stringify(envelope));
+
+  const decision = await withDeadline(
+    delivery.deliver({ requestId, toolName: 'fs.write', reason: 'poll fallback' }, { timeoutMs: 2_000 }),
+    5_000,
+  );
+  assert.equal(decision, 'approve');
+  assert.equal(device.deviceId, 'device-poll');
+  carrier.stop();
+});
+
+test('a restarted host adopts the newest subscription already on the topic', async () => {
+  // The bug this guards: a host reload starts with an empty push map, so a
+  // request raised before the phone page reloads produces no notification at
+  // all. The relay still holds the last publication; adopt it at start.
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-backfill', key: KEY });
+  const transport = new FakeTransport();
+  const receiver = createECDH('prime256v1');
+  receiver.generateKeys();
+  const keys = {
+    p256dh: receiver.getPublicKey().toString('base64url'),
+    auth: randomBytes(16).toString('base64url'),
+  };
+  // Both were published while no host process existed.
+  transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/old', keys } }));
+  transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/new', keys } }));
+
+  const carrier = createNtfyCarrier({ transport, registry, ping: false, push: { vapid: generateVapidKeys() } });
+  const originalFetch = globalThis.fetch;
+  const pushes = [];
+  globalThis.fetch = async (url, init) => {
+    pushes.push({ url, init });
+    return new Response('', { status: 201 });
+  };
+  try {
+    carrier.start();
+    await new Promise((resolve) => setImmediate(resolve));
+    assert.equal(carrier.pushSubscriptionCount, 1, 'the retained publication is adopted at start');
+
+    await carrier.notify(device.deviceId, QUESTION);
+    assert.equal(pushes.at(-1)?.url, 'https://push.example.test/new', 'the newest subscription wins');
   } finally {
     globalThis.fetch = originalFetch;
     carrier.stop();

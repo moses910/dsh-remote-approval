@@ -6,24 +6,28 @@ when that prompt appears on a machine the owner has stepped away from, work stal
 the escalation fails closed. This plugin joins DSH's existing `approval/request`
 waterfall as a phone answerer: the tool name and the agent's own stated justification
 travel end-to-end encrypted over [ntfy.sh](https://ntfy.sh) to a paired phone, and a
-signed, single-use **Approve** or **Deny** comes back. Plain Node ESM, zero runtime
-dependencies, no build step; Node >= 22 (verified on 26).
+signed, single-use **Approve** or **Deny** comes back. Away mode is the live switch:
+`/away 2h`, `/back`, or the **Away mode** row in Settings → General, with an optional
+deadline that turns it off by itself. Plain Node ESM, one runtime dependency (the DSH
+Schemastery package) and no build step; Node >= 22 (verified on 26).
 
 ## What it looks like
 
 ```
-1. a DSH agent raises a sandbox escalation (workspace-write -> danger-full-access)
-2. the plugin, only while armed, seals the tool name + justification for the phone
-3. ntfy.sh relays one opaque blob; the paired phone opens it
-4. the phone shows the tool and the agent's stated reason
-5. Approve / Deny is signed, bound to the request id, and posted back
-6. the host verifies signature + TTL + single use -> allowed-once (silence -> rejected)
+1. the owner steps away and arms away mode (`/away`, or the Settings row)
+2. a DSH agent raises a sandbox escalation (workspace-write -> danger-full-access)
+3. the plugin, while away mode is on, seals the tool name + justification for the phone
+4. ntfy.sh relays one opaque blob; the paired phone opens it
+5. the phone shows the tool and the agent's stated reason
+6. Approve / Deny is signed, bound to the request id, and posted back
+7. the host verifies signature + TTL + single use -> allowed-once (silence -> rejected)
 ```
 
 ## Install the host plugin
 
-The bundle installs straight from git: plain ESM, no runtime dependencies, no build
-step, so there is no build-script allowance to approve.
+The bundle installs straight from git: plain ESM, one runtime dependency (the DSH
+Schemastery package) and no build step, so there is no build-script allowance to
+approve.
 
 1. In the DSH Web app, open **Plugins** in the sidebar, choose **Add plugin**, and
    install this target:
@@ -37,8 +41,8 @@ step, so there is no build-script allowance to approve.
 3. The plugin is configured through the DSH profile's `cordis.patch.yml`; the bundle
    ships its default row in [cordis.patch.yml](./cordis.patch.yml) and
    [SPEC.md](./SPEC.md) lists every option. `npm run pair` (below) prints the row to
-   paste. Remote approval stays off while `armed: false`, so the phone is never asked
-   until you arm it.
+   paste. Remote approval stays off until away mode is on: `/away`, the Settings
+   switch, or the legacy `armed: true` seed while `away` has never been written.
 
 Then put the app on the phone and pair it (below).
 
@@ -101,6 +105,10 @@ on page load, because browsers only allow it from a user gesture. Once granted, 
 republishes its subscription on every load, which is what heals a stale endpoint after a
 reinstall or a cleared-data event.
 
+The host also reads the retained subscription when it starts, so a restarted host does
+not go silent until the phone happens to open the app again: the relay keeps recent
+messages, and the newest subscription on that topic is adopted at startup.
+
 If the page cannot offer notifications it says why instead of hiding the section: a
 pairing minted before push existed has no push key, an installed copy may be running an
 old build (the footer shows `build vN`), or the browser may have blocked the permission.
@@ -115,13 +123,56 @@ Two other paths still matter:
   approver's own notification.
 
 Questions expire on the host's own deadline, sealed into the question, so a card older
-than the configured `timeoutMs` is shown as **Expired** and offers no buttons.
+than the configured `timeoutMs` is shown as **Expired** and offers no buttons. The card
+flips to **Expired** at that deadline even if it was rendered earlier, and a tap after
+the deadline is refused instead of being sent — the host has already failed the request
+closed by then, so a late approval would only claim "sent" after the decision was
+discarded.
+
+## Away mode
+
+Away mode is the live switch that decides who answers sandbox escalations: while it is
+on they route to the paired phone, while it is off they prompt on this machine. It is a
+DSH setting, not a startup constant, so it changes without editing the profile or
+restarting DSH.
+
+- **`/away [duration]`** arms it. With no argument the window is **one hour**; it also
+  takes `30m`, `2h`, `1d`, a bare number of minutes, a clock time (`18:00`, `6pm`), or
+  `forever` for no deadline. The reply names the deadline, the target device, and the
+  fail-closed window, warns when no phone is paired, and says when the setting is
+  runtime-only (the settings service cannot store it). Input it cannot parse leaves the
+  switch exactly as it was.
+- **`/back`** disarms it; escalations prompt locally again.
+- **Settings → General → Away mode** is the same switch as a row: turning it on writes
+  `away: true` and `awayUntil: now + 1h` together, turning it off writes `false` and
+  `0`, and while it is on the row shows the deadline and the rule that unanswered
+  requests are denied. The switch is disabled, with the reason shown, when the settings
+  namespace is read-only or unavailable.
+
+The deadline is a real expiry (a TTL): the plugin owns a timer, flips the switch off
+when it passes, and persists the closed state once — so a stale `away: true` from a
+previous run never routes a request, and a deadline that has already passed is treated
+as off on load. `armed` survives as the legacy static seed, read only while `away` has
+never been written; it is a volatile field too, so the row shows a legacy-seeded profile
+as away instead of "off" while the host is routing. Writing `away` (from `/away`, `/back`,
+or the row) takes over from then on.
+
+While away, the model is told so through a runtime context (`remote-approval:away`): the
+owner is away until the deadline, escalations are answered on the paired phone, a tap
+may take up to `timeoutMs`, unanswered requests are denied, and no desktop prompt should
+be expected. The context is removed when the switch goes back. The phone keeps its
+existing role — it answers questions; it cannot flip the switch, and there is no "I'm
+back" control on the phone.
+
+The live setting is a Schemastery Config (`src/config.js`, re-exported by `index.js`).
+That is why the bundle has one runtime dependency, `@deepseek-ai/schemastery`, the same
+package the running DSH installation resolves.
 
 ## Testing
 
 | Layer | Run | Proves | Cannot prove |
 | --- | --- | --- | --- |
-| Offline suite | `npm test` | 115/115 tests: routing and outcomes at the DSH approval seam, pairing and revocation, HMAC signatures, TTL and replay rejection, sealed questions (including the host deadline), the ntfy carrier and its wake ping over a stub transport, and the phone's WebCrypto byte-for-byte against the host's Node crypto. | Any real network: no real relay, browser, or phone is involved. |
+| Offline suite | `npm install`, then `npm test` | 169/169 tests: routing and outcomes at the DSH approval seam, the away switch (input parsing, expiry, persistence, and the Settings-config schema), pairing and revocation, HMAC signatures, TTL and replay rejection, sealed questions (including the host deadline), the ntfy carrier and its wake ping over a stub transport, and the phone's WebCrypto byte-for-byte against the host's Node crypto. | Any real network: no real relay, browser, or phone is involved — the Settings row is not exercised here. |
 | Dry run over the real relay | `npm run e2e` (needs outbound HTTPS) | The full host -> real ntfy.sh -> `phone/crypto.js` -> host loop, headless: topics, sealing, signing, verification, a wake ping with no operation detail, and a single-use grant. | The DOM, a human tap, the PWA install, the ntfy mobile app, or a physical device. |
 | Your phone, without DSH | `npm run test-question` | That the device you paired can open a sealed question, render it, sign a decision, and have the host verify it — using the identity in `pairing.json`, with nothing granted that outlives the run. | DSH's own routing: the self-test question never touches the approval waterfall. |
 | Real page, real tap | `npm run ui-test` (needs Chrome; launches it and drives it) | The actual `phone/` page: pairing from a link, the live stream, the rendered tool + reason, the Approve tap, the signed POST, and `allowed-once` on the host. | Phone OS behaviour: home-screen install, storage on that device, the notification app. |
@@ -149,20 +200,27 @@ runs the same suite in-process and is the supported form.
 - **Approval is always `allowed-once`**: one operation, never a standing grant.
 - **Fail closed**: timeout (60 s default), no paired phone, an unreadable or malformed
   decision, or a revoked device all yield `rejected`, never a hang.
-- **One host <-> one phone identity in v1**: no background push, no multi-user, no
-  "remember this decision", no phone-initiated revoke-all.
+- **Away mode is a host-side switch.** `/away`, `/back`, and the Settings row run in
+  DSH; the phone answers questions but cannot change the switch, and the switch is
+  never inferred from idle time or a locked screen. An explicit command, a settings
+  write, or the deadline is the only thing that flips it.
+- **One host <-> one phone identity in v1**: no multi-user, no "remember this
+  decision", no phone-initiated revoke-all.
 - **The phone's clock matters**: a badly skewed clock can get in-TTL decisions
   rejected.
 
 ## Layout
 
 ```
-index.js            host-bundle entry (re-exports the plugin)
+index.js            host-bundle entry (re-exports the plugin and its Config)
 dsh-plugin.json     host plugin manifest
 cordis.patch.yml    loader row and shipped defaults
-src/                host plugin: routing, delivery contract, pairing, sealing, decisions, ntfy carrier
+src/                host plugin: routing, delivery contract, pairing, sealing, decisions,
+                    ntfy carrier, and away mode (away.js, commands.js, config.js)
+client/             browser half: the Away mode row in Settings -> General (plain JS, no build)
+locale/             bundle metadata (en/zh) for the plugin's Settings entry
 phone/              self-contained PWA: WebCrypto, pairing + question UI, URL builders, service worker
-test/               offline node:test suites (host, carrier, and host <-> phone crypto)
+test/               offline node:test suites (host, away mode, carrier, and host <-> phone crypto)
 scripts/            pair (mint identity + print payload), e2e dry run, local static server
 index.html          GitHub Pages landing redirect to phone/
 phone/README.md     phone surface details

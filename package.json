@@ -1,17 +1,21 @@
 {
   "name": "dsh-remote-approval",
-  "version": "0.6.0",
-  "description": "Phone answerer for DeepSeek Harness sandbox escalations: sealed questions over ntfy, signed single-use decisions, an installable phone PWA, and a contentless wake ping for the ntfy app",
+  "version": "0.7.0",
+  "description": "Phone answerer for DeepSeek Harness sandbox escalations: sealed questions over ntfy, signed single-use decisions, an installable phone PWA, and a live away switch owned by the owner",
   "private": true,
   "type": "module",
   "main": "./index.js",
   "exports": {
     ".": "./index.js",
+    "./client": "./client/client.js",
+    "./locale/*.json": "./locale/*.json",
     "./cordis.patch.yml": "./cordis.patch.yml"
   },
   "files": [
     "index.js",
     "src/",
+    "client/",
+    "locale/",
     "phone/",
     "dsh-plugin.json",
     "cordis.patch.yml"
@@ -19,6 +23,14 @@
   "dsh": {
     "bundle": {
       "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-settings"
+      ]
     }
   },
   "license": "MIT",
@@ -34,5 +46,8 @@
   },
   "devDependencies": {
     "playwright-core": "^1.65.1"
+  },
+  "dependencies": {
+    "@deepseek-ai/schemastery": "3.20.0-alpha.1"
   }
 }

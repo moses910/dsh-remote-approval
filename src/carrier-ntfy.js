@@ -38,6 +38,10 @@ const TOPIC_DOMAIN = 'remote-approval-topic';
 const RECONNECT_INITIAL_MS = 50;
 /** Upper bound for the NDJSON stream reconnect backoff. */
 const RECONNECT_MAX_MS = 5_000;
+/** How often a pending request also polls the decision topic as a stream fallback. */
+const DECISION_POLL_MS = 2_000;
+/** How much retained decision history one poll reads. */
+const DECISION_POLL_SINCE = '10m';
 /** Default ntfy notification title for a wake ping (shown by the ntfy app). */
 export const DEFAULT_PING_TITLE = 'DSH approval requested';
 /** Default ntfy notification body for a wake ping. Carries no operation detail. */
@@ -237,6 +241,68 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
   const pushSubscriptions = new Map();
   /** Per-device subscription-topic listeners, keyed like the decision ones. @type {Map<string, { key: string, off: () => void }>} */
   const subscriptionTopics = new Map();
+  /** Polling fallback while a decision is pending; a stale stream must not lose one. @type {ReturnType<typeof setInterval> | null} */
+  let decisionPoll = null;
+  let polling = false;
+
+  /**
+   * Host: hand one received envelope to the pending handler for its request.
+   * Shared by the live stream and the polling fallback, so both paths verify and
+   * settle through exactly the same code.
+   * @param {string} deviceId
+   * @param {unknown} message
+   */
+  function dispatchDecision(deviceId, message) {
+    const envelope = parsePayload(message);
+    if (!envelope || typeof envelope.requestId !== 'string') return;
+    const handler = pending.get(envelope.requestId);
+    if (!handler) return;
+    handler(deviceId, /** @type {Record<string, unknown>} */ (envelope));
+  }
+
+  /**
+   * Host: the alert stream is the fast path, but a long-lived connection can go
+   * quiet without erroring. While any request is pending, also read the relay's
+   * retained messages, so a decision already published still lands. Duplicates
+   * are harmless: the ledger accepts a request id at most once.
+   * @returns {Promise<void>}
+   */
+  async function pollDecisions() {
+    if (polling || pending.size === 0) return;
+    if (typeof transport.read !== 'function') return;
+    polling = true;
+    try {
+      for (const deviceId of registry.pairedDevices()) {
+        const key = registry.keyOf(deviceId);
+        if (typeof key !== 'string' || key.length === 0) continue;
+        const events = await transport.read(topicFor('d', key), { since: DECISION_POLL_SINCE });
+        for (const event of events) dispatchDecision(deviceId, event);
+      }
+    } catch {
+      // Best effort: the stream and the next poll remain.
+    } finally {
+      polling = false;
+    }
+  }
+
+  /** Host: start the pending-decision poller once. */
+  function ensureDecisionPolling() {
+    if (decisionPoll !== null || typeof transport.read !== 'function') return;
+    decisionPoll = setInterval(() => {
+      void pollDecisions();
+    }, DECISION_POLL_MS);
+    // Never hold a process open for a poller that only lives alongside a request.
+    decisionPoll.unref?.();
+    // Catch an envelope already published before this request registered.
+    void pollDecisions();
+  }
+
+  /** Host: stop the poller when nothing is waiting any more. */
+  function stopDecisionPollingIfIdle() {
+    if (pending.size > 0 || decisionPoll === null) return;
+    clearInterval(decisionPoll);
+    decisionPoll = null;
+  }
 
   /**
    * Track a transport unsubscribe so `stop()` and `subscriberCount` see it. The
@@ -280,11 +346,7 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     if (current) dropDecisionSubscription(deviceId);
 
     const unsubscribe = transport.subscribe(topicFor('d', key), (message) => {
-      const envelope = parsePayload(message);
-      if (!envelope || typeof envelope.requestId !== 'string') return;
-      const handler = pending.get(envelope.requestId);
-      if (!handler) return;
-      handler(deviceId, /** @type {Record<string, unknown>} */ (envelope));
+      dispatchDecision(deviceId, message);
     });
 
     let active = true;
@@ -323,15 +385,43 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
 
   /** Close every subscription this carrier opened (idempotent). */
   function stop() {
+    if (decisionPoll !== null) {
+      clearInterval(decisionPoll);
+      decisionPoll = null;
+    }
     for (const off of [...subscriptions]) off();
     for (const deviceId of [...decisionSubscriptions.keys()]) dropDecisionSubscription(deviceId);
     for (const deviceId of [...subscriptionTopics.keys()]) dropSubscriptionTopic(deviceId);
   }
 
   /**
+   * Host: store a subscription publication for one device. Shared by the live
+   * topic listener and the startup backfill, so both accept the same shape.
+   * @param {string} deviceId
+   * @param {unknown} message raw payload or ntfy `{ event, message }`
+   * @returns {boolean} whether a valid subscription was stored
+   */
+  function adoptSubscription(deviceId, message) {
+    const parsed = parsePayload(message);
+    const subscription = parsed?.subscription;
+    if (!subscription || typeof subscription !== 'object') return false;
+    const candidate = /** @type {{ endpoint?: unknown, keys?: { p256dh?: unknown, auth?: unknown } }} */ (subscription);
+    if (typeof candidate.endpoint !== 'string' || !candidate.keys) return false;
+    if (typeof candidate.keys.p256dh !== 'string' || typeof candidate.keys.auth !== 'string') return false;
+    pushSubscriptions.set(deviceId, {
+      endpoint: candidate.endpoint,
+      keys: { p256dh: candidate.keys.p256dh, auth: candidate.keys.auth },
+    });
+    return true;
+  }
+
+  /**
    * Host: listen on one device's push-subscription topic. The page republishes its
    * subscription on every load, so a reinstalled PWA or a fresh browser replaces the
-   * stored endpoint rather than leaving a dead one behind.
+   * stored endpoint rather than leaving a dead one behind. The relay also retains
+   * recent publications, so the newest one is adopted at start: a host restart
+   * otherwise forgets the endpoint and silently stops pushing until the owner opens
+   * the app again.
    * @param {string} deviceId
    */
   function ensureSubscriptionTopic(deviceId) {
@@ -345,18 +435,25 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     if (current && current.key === key) return;
     if (current) dropSubscriptionTopic(deviceId);
 
-    const unsubscribe = transport.subscribe(topicFor('s', key), (message) => {
-      const parsed = parsePayload(message);
-      const subscription = parsed?.subscription;
-      if (!subscription || typeof subscription !== 'object') return;
-      const candidate = /** @type {{ endpoint?: unknown, keys?: { p256dh?: unknown, auth?: unknown } }} */ (subscription);
-      if (typeof candidate.endpoint !== 'string' || !candidate.keys) return;
-      if (typeof candidate.keys.p256dh !== 'string' || typeof candidate.keys.auth !== 'string') return;
-      pushSubscriptions.set(deviceId, {
-        endpoint: candidate.endpoint,
-        keys: { p256dh: candidate.keys.p256dh, auth: candidate.keys.auth },
-      });
+    const subscriptionTopic = topicFor('s', key);
+    let live = false;
+    const unsubscribe = transport.subscribe(subscriptionTopic, (message) => {
+      if (adoptSubscription(deviceId, message)) live = true;
     });
+
+    if (typeof transport.read === 'function') {
+      // Best effort: the live listener stays the source of truth, and a live
+      // publication always wins over history.
+      Promise.resolve()
+        .then(() => transport.read(subscriptionTopic, { since: '12h' }))
+        .then((events) => {
+          if (live) return;
+          for (let index = events.length - 1; index >= 0; index -= 1) {
+            if (adoptSubscription(deviceId, events[index])) break;
+          }
+        })
+        .catch(() => {});
+    }
 
     let active = true;
     const off = () => {
@@ -480,11 +577,13 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     // Also lazily ensure on decision registration: a device paired after start()
     // is covered even before the first publish reaches it.
     ensureAllDecisionSubscriptions();
+    ensureDecisionPolling();
     let active = true;
     return () => {
       if (!active) return;
       active = false;
       if (pending.get(requestId) === handler) pending.delete(requestId);
+      stopDecisionPollingIfIdle();
     };
   }
 
@@ -614,6 +713,43 @@ export function createHttpTransport({ baseUrl = DEFAULT_NTFY_BASE_URL } = {}) {
         return response.ok === true;
       } catch {
         return false;
+      }
+    },
+
+    /**
+     * Read recent messages from one topic without keeping a stream open. Used to
+     * adopt the newest push subscription at start, when the page published it
+     * before this host process existed.
+     * @param {string} topic
+     * @param {{ since?: string }} [options] ntfy duration (default `12h`)
+     * @returns {Promise<Array<{ event: string, topic?: string, message?: string }>>}
+     */
+    async read(topic, { since = '12h' } = {}) {
+      if (typeof topic !== 'string' || topic.length === 0) {
+        throw new TypeError('createHttpTransport().read(topic): topic must be a non-empty string');
+      }
+      if (typeof since !== 'string' || since.length === 0) {
+        throw new TypeError('createHttpTransport().read(topic, { since }): since must be a non-empty string');
+      }
+      try {
+        const response = await fetch(`${base}/${topic}/json?poll=1&since=${encodeURIComponent(since)}`);
+        if (!response || !response.ok) return [];
+        const text = await response.text();
+        /** @type {Array<{ event: string, topic?: string, message?: string }>} */
+        const events = [];
+        for (const line of text.split(/\r?\n/)) {
+          const trimmed = line.trim();
+          if (trimmed.length === 0) continue;
+          try {
+            const event = JSON.parse(trimmed);
+            if (event && typeof event === 'object' && event.event === 'message') events.push(event);
+          } catch {
+            // Malformed history line: skip, never throw.
+          }
+        }
+        return events;
+      } catch {
+        return [];
       }
     },
 

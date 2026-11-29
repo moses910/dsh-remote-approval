@@ -11,8 +11,8 @@
  * signed and bound to the exact `requestId` before it is sent back.
  */
 
-import { openQuestion, signEnvelope, topicFor } from './crypto.js?v=6';
-import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js?v=6';
+import { openQuestion, signEnvelope, topicFor } from './crypto.js?v=7';
+import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscriptionPublishUrl } from './urls.js?v=7';
 
 /**
  * The build this page is running, shown in the footer.
@@ -21,7 +21,7 @@ import { decisionPublishUrl, questionHistoryUrl, questionStreamUrl, subscription
  * shell long after a new one is deployed, with no visible difference. A stamp turns
  * "is my phone running the new code?" into a screenshot instead of a guess.
  */
-const BUILD = 'v6';
+const BUILD = 'v7';
 
 /** Where the out-of-band pairing payload is kept on this phone. */
 const STORAGE_KEY = 'dsh-ra-pairing-v1';
@@ -480,6 +480,19 @@ function renderQuestion(question, wire) {
     approve.addEventListener('click', () => void decide(card, question, 'approve', [approve, deny], outcome));
     deny.addEventListener('click', () => void decide(card, question, 'deny', [approve, deny], outcome));
 
+    // The card must stop offering a decision at the host's own deadline, not
+    // whenever the owner last rendered it: a late tap is silently discarded by
+    // the host, so sending one would only claim "sent" after the failure.
+    const expireTimer = setTimeout(() => {
+      card.classList.add('expired');
+      card.classList.remove('sent');
+      for (const button of [approve, deny]) button.disabled = true;
+      ageLabel.textContent = 'Expired';
+      outcome.className = 'outcome expired';
+      outcome.textContent = 'Expired before a decision reached the host; nothing was sent.';
+    }, Math.max(0, expiresAt - Date.now()) + 50);
+    card.expiryTimer = expireTimer;
+
     actions.append(approve, deny);
     card.append(actions, outcome);
   }
@@ -502,6 +515,19 @@ function renderQuestion(question, wire) {
 async function decide(card, question, decision, buttons, outcome) {
   const p = pairing;
   if (!p) return;
+
+  // Re-check the host's sealed deadline at tap time. The render check only
+  // covers the moment the card appeared; a request that expired while the owner
+  // was reaching for the button must not send a decision the host will discard.
+  if (typeof question.expiresAt === 'number' && Date.now() > question.expiresAt) {
+    if (card.expiryTimer) clearTimeout(card.expiryTimer);
+    card.classList.add('expired');
+    for (const button of buttons) button.disabled = true;
+    outcome.className = 'outcome expired';
+    outcome.textContent = 'Expired before a decision reached the host; nothing was sent.';
+    return;
+  }
+
   for (const button of buttons) button.disabled = true;
   outcome.className = 'outcome';
   outcome.textContent = decision === 'approve' ? 'Signing approval…' : 'Signing denial…';
@@ -515,6 +541,7 @@ async function decide(card, question, decision, buttons, outcome) {
       body: JSON.stringify(envelope),
     });
     if (!response.ok) throw new Error(`the carrier answered ${response.status}`);
+    if (card.expiryTimer) clearTimeout(card.expiryTimer);
     card.classList.add('sent');
     outcome.classList.add('sent');
     outcome.textContent = decision === 'approve'

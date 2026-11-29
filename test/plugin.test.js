@@ -8,7 +8,7 @@ import { withDeadline } from './helpers.js';
 const ESCALATION_REASON = 'escalate sandbox to danger-full-access: build';
 const PAIRING = Object.freeze({ deviceId: 'phone-1', key: 'stand-in-key-1' });
 
-function fakeCtx() {
+function fakeCtx({ services = {} } = {}) {
   const calls = [];
   let offCalls = 0;
   const ctx = {
@@ -18,9 +18,38 @@ function fakeCtx() {
         offCalls += 1;
       };
     },
+    get: (name) => services[name],
+    // The production wiring acquires commands/systemPrompt through ctx.inject,
+    // so the fake honours it (and runs the callback with the same services).
+    inject(_deps, callback) {
+      callback({ get: (name) => services[name] });
+      return () => {};
+    },
+    fiber:
+      services.entryId === undefined
+        ? undefined
+        : { entry: { options: { id: services.entryId } } },
   };
   return { ctx, calls, offCalls: () => offCalls };
 }
+
+/** A live volatile Config reference, as the Loader hands one to `apply`. */
+function ref(initial) {
+  return {
+    value: initial,
+    get() {
+      return this.value;
+    },
+  };
+}
+
+/** Let the promise chain behind a fire-and-forget persist settle. */
+async function tick() {
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+}
+
+const escalation = () => Object.freeze({ toolName: 'fs.write', reason: ESCALATION_REASON });
 
 /**
  * A carrier injected into the plugin: the in-memory behavior, plus the lifecycle
@@ -346,6 +375,267 @@ test('a disabled plugin registers nothing', () => {
 
 test('the plugin declares the approval service dependency', () => {
   assert.deepEqual(inject, ['approval']);
+});
+
+// ---------------------------------------------------------------------------
+// Away mode: one live switch that routes escalations to the phone, persists
+// through the settings service, and tells the model the owner has stepped away.
+// ---------------------------------------------------------------------------
+test('an away reference arms delivery and a volatile update disarms it live', async () => {
+  const awayRef = ref(true);
+  const untilRef = ref(0);
+  const { ctx, calls } = fakeCtx();
+  const control = apply(ctx, {
+    enabled: true,
+    away: awayRef,
+    awayUntil: untilRef,
+    timeoutMs: 40,
+    pairing: PAIRING,
+    phoneBehavior: 'approve',
+  });
+
+  const answerer = calls.find((call) => call.event === 'approval/request').listener;
+  const volatile = calls.find((call) => call.event === 'loader/volatile-update');
+  assert.ok(volatile, 'a live away reference must listen for committed config changes');
+
+  assert.equal(await answerer(escalation(), async () => 'delegated'), 'allowed-once');
+
+  awayRef.value = false;
+  volatile.listener();
+  assert.equal(control.away().on, false);
+  assert.equal(await answerer(escalation(), async () => 'delegated'), 'delegated');
+  control();
+});
+
+test('a written away:false wins over the legacy armed:true seed', async () => {
+  const { ctx, calls } = fakeCtx();
+  const control = apply(ctx, { enabled: true, armed: true, away: ref(false), timeoutMs: 40, pairing: PAIRING });
+
+  const answerer = calls.find((call) => call.event === 'approval/request').listener;
+  assert.equal(await answerer(escalation(), async () => 'delegated'), 'delegated');
+  control();
+});
+
+test('schema-resolved empty optional objects mean "not configured", not a broken carrier', async () => {
+  // A declared Config schema resolves an absent optional object to `{}`; the
+  // plugin must read that as "no relay, no phone" rather than building an ntfy
+  // carrier without an address or adopting an identity without a key.
+  const { ctx, calls } = fakeCtx();
+  const control = apply(ctx, { enabled: true, armed: true, timeoutMs: 30, pairing: {}, ntfy: {}, push: {} });
+
+  const answerer = calls.find((call) => call.event === 'approval/request').listener;
+  assert.equal(await answerer(escalation(), async () => 'delegated'), 'rejected');
+  control();
+});
+
+test('an empty push object beside a configured relay means ping-only, not a load failure', () => {
+  // The bug this guards: `push` absent resolves to `{}`, and the old check
+  // treated any non-null push as configured, so `ntfy: { baseUrl }` alone threw.
+  const { ctx } = fakeCtx();
+  const control = apply(ctx, {
+    enabled: true,
+    ntfy: { baseUrl: 'https://ntfy.example.test/' },
+    push: {},
+    timeoutMs: 30,
+  });
+  control();
+});
+
+test('a relay object with a misspelled address is refused instead of silently going offline', () => {
+  const { ctx } = fakeCtx();
+  assert.throws(
+    () => apply(ctx, { enabled: true, ntfy: { baseURL: 'https://ntfy.example.test/' }, timeoutMs: 30 }),
+    /ntfy\.baseUrl/,
+  );
+});
+
+test('a stale away deadline is persisted closed exactly once on load', async () => {
+  const updates = [];
+  const settings = {
+    async update(ns, patch) {
+      updates.push({ ns, patch });
+    },
+  };
+  const { ctx } = fakeCtx({ services: { settings, entryId: 'dsh-remote-approval' } });
+  const control = apply(ctx, {
+    enabled: true,
+    away: ref(true),
+    awayUntil: ref(Date.now() - 1_000),
+    timeoutMs: 30,
+  });
+
+  await tick();
+  assert.deepEqual(updates, [
+    { ns: 'dsh-remote-approval', patch: { away: false, awayUntil: 0 } },
+  ]);
+  assert.equal(control.away().on, false);
+  control();
+});
+
+test('/away and /back register on the commands service and flip the persisted state', async (t) => {
+  const registrations = [];
+  const updates = [];
+  const commands = {
+    register(definition) {
+      registrations.push(definition);
+      return () => {
+        const at = registrations.indexOf(definition);
+        if (at >= 0) registrations.splice(at, 1);
+      };
+    },
+  };
+  const settings = {
+    async update(ns, patch) {
+      updates.push({ ns, patch });
+    },
+  };
+  const { ctx } = fakeCtx({ services: { commands, settings, entryId: 'dsh-remote-approval' } });
+  const control = apply(ctx, { enabled: true, timeoutMs: 30_000, pairing: PAIRING });
+  t.after(() => control());
+
+  assert.deepEqual(registrations.map((definition) => definition.name).sort(), ['away', 'back']);
+
+  const away = registrations.find((definition) => definition.name === 'away');
+  const awayResult = await away.handler({ rawInput: '30m' });
+  assert.equal(awayResult.kind, 'success');
+  assert.match(awayResult.text, /phone-1/, 'the success text names the target device');
+  assert.match(awayResult.text, /30 s/, 'the success text states the fail-closed window');
+  assert.equal(control.away().on, true);
+  await tick();
+  assert.equal(updates.at(-1).ns, 'dsh-remote-approval');
+  assert.equal(updates.at(-1).patch.away, true);
+  assert.ok(updates.at(-1).patch.awayUntil > Date.now());
+
+  const back = registrations.find((definition) => definition.name === 'back');
+  const backResult = await back.handler({ rawInput: '' });
+  assert.equal(backResult.kind, 'success');
+  assert.equal(control.away().on, false);
+  await tick();
+  assert.deepEqual(updates.at(-1).patch, { away: false, awayUntil: 0 });
+
+  control();
+  assert.deepEqual(registrations, [], 'dispose unregisters both commands');
+});
+
+test('an away prompt context is registered while away and disposed on return', async (t) => {
+  const contexts = [];
+  const systemPrompt = {
+    context(definition) {
+      const entry = { definition, disposed: false };
+      contexts.push(entry);
+      return () => {
+        entry.disposed = true;
+      };
+    },
+  };
+  const awayRef = ref(true);
+  const { ctx, calls } = fakeCtx({ services: { systemPrompt } });
+  const control = apply(ctx, { enabled: true, away: awayRef, timeoutMs: 30_000 });
+  t.after(() => control());
+
+  assert.equal(contexts.length, 1);
+  assert.match(contexts[0].definition.text(), /away from this computer/);
+  assert.match(contexts[0].definition.text(), /30 s/);
+
+  awayRef.value = false;
+  calls.find((call) => call.event === 'loader/volatile-update').listener();
+  assert.equal(contexts[0].disposed, true);
+  control();
+});
+
+test('setAway and back are usable as a runtime control surface', async (t) => {
+  const updates = [];
+  const settings = {
+    async update(ns, patch) {
+      updates.push(patch);
+    },
+  };
+  const { ctx } = fakeCtx({ services: { settings, entryId: 'dsh-remote-approval' } });
+  const control = apply(ctx, { enabled: true, timeoutMs: 30_000 });
+  t.after(() => control());
+
+  const armed = await control.setAway(Date.now() + 60_000);
+  assert.equal(armed.on, true);
+  assert.equal(armed.persisted, true);
+  assert.equal(updates.at(-1).away, true);
+
+  const back = await control.back();
+  assert.equal(back.on, false);
+  assert.deepEqual(updates.at(-1), { away: false, awayUntil: 0 });
+  control();
+});
+
+test('the away context registers from the plugin context even when inject never fires', async () => {
+  // The bug this guards: registering the prompt from an injected child scope
+  // left the agent prompt without the away line after a restart.
+  const contexts = [];
+  const systemPrompt = {
+    context(definition) {
+      const entry = { definition, disposed: false };
+      contexts.push(entry);
+      return () => {
+        entry.disposed = true;
+      };
+    },
+  };
+  const awayRef = ref(true);
+  const { ctx } = fakeCtx({ services: { systemPrompt } });
+  ctx.inject = () => () => {};
+
+  const control = apply(ctx, { enabled: true, away: awayRef, timeoutMs: 30_000 });
+  assert.equal(contexts.length, 1);
+  assert.match(contexts[0].definition.text(), /away from this computer/);
+  control();
+});
+
+test('a volatile update after dispose cannot re-arm a torn-down plugin', async () => {
+  // The bug this guards: the volatile listener outlived dispose(), so a late
+  // settings commit re-armed delivery and registered a prompt context after the
+  // approval answerer was gone.
+  const updates = [];
+  const settings = {
+    async update(ns, patch) {
+      updates.push(patch);
+    },
+  };
+  const awayRef = ref(false);
+  const { ctx, calls } = fakeCtx({ services: { settings, entryId: 'dsh-remote-approval' } });
+  const control = apply(ctx, { enabled: true, away: awayRef, timeoutMs: 30_000 });
+  const volatile = calls.find((call) => call.event === 'loader/volatile-update');
+
+  control();
+  awayRef.value = true;
+  volatile.listener();
+
+  assert.equal(control.away().on, false, 'a disposed plugin must not re-arm');
+  await tick();
+  assert.deepEqual(updates, [], 'a disposed plugin must not persist');
+});
+
+test('/back reports a runtime-only setting when the settings write is refused', async (t) => {
+  const registrations = [];
+  const commands = {
+    register(definition) {
+      registrations.push(definition);
+      return () => {};
+    },
+  };
+  const settings = {
+    async update() {
+      throw new Error('read-only document');
+    },
+  };
+  const awayRef = ref(true);
+  const { ctx } = fakeCtx({ services: { commands, settings, entryId: 'dsh-remote-approval' } });
+  const control = apply(ctx, { enabled: true, away: awayRef, timeoutMs: 30_000 });
+  t.after(() => control());
+
+  const back = registrations.find((definition) => definition.name === 'back');
+  const result = await back.handler({ rawInput: '' });
+  assert.equal(result.kind, 'success');
+  assert.match(result.text, /runtime-only/);
+  assert.equal(control.away().on, false);
+  control();
 });
 
 // ---------------------------------------------------------------------------

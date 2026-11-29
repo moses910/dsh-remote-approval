@@ -367,3 +367,184 @@ support, subscribe error) and stamps its build in the footer.
   page is opened again.
 - The ntfy channel is the only fallback if a subscription expires (cleared site data,
   reinstalled browser); nothing currently detects that a push silently stopped arriving.
+
+---
+
+## Away mode — the live switch (build log)
+
+Built 2026-11-28. Status: **built and offline-tested** — the host state machine, the two
+commands, the Config schema, and the plugin wiring are covered by `npm test`; the
+Settings row registers through the slot and form APIs and was reviewed at that level,
+but it has not been flipped in a live browser yet (see *Still unverified*).
+
+### What was built
+
+- **`src/away.js`** — the away state machine: `parseAwayUntil` (durations, a bare minute
+  count, a clock time, `forever`-style words, default 1 hour, 30-day cap),
+  `formatAwayUntil`, and `AwayState` (derived on/until, one expiry timer at the
+  deadline, change notification, `sync` that reports an already-passed deadline as
+  `expired`). Clock and timer are injected, so expiry is tested without waiting.
+- **`src/config.js`** — the bundle's Schemastery Config. `away` and `awayUntil` are
+  `.volatile()`, which is what makes them a DSH setting: the settings service projects
+  them into Settings and `/away` can write them in the running plugin. The legacy
+  `armed` seed is volatile as well, so the row can show a profile that has not written
+  `away` yet as away instead of "off". The pairing key and the Web Push private key
+  carry `role('secret')`. `index.js` re-exports `Config`.
+- **`src/commands.js`** — `/away [30m | 2h | 18:00 | forever]` (default 1 hour) and
+  `/back`, with the input hint. `/away` parses and arms before persisting (a refused
+  input leaves the switch unchanged), then names the deadline, the target device, and
+  the rounded fail-closed window; it warns when no phone is paired and says when the
+  setting is runtime-only. `/back` disarms and persists `false`/0.
+- **`src/plugin.js`** — reads `away`/`awayUntil` as live references (seeding from the
+  legacy `armed` flag only while `away` has never been written), keeps the `AwayState`
+  in sync with the delivery switch, persists every change through the settings service
+  under the profile entry id, adopts committed writes on `loader/volatile-update`, and
+  registers one model-visible runtime context (`remote-approval:away`) while away. A
+  stale `away: true` is closed and persisted once at load. The commands are registered
+  through `ctx.inject(['commands'])` so a missing commands service does not break the
+  approval path, and `dispose()` unregisters them and removes the context.
+- **`client/client.js`** — the browser half, plain JS on the
+  page's module loader, no build. It registers one "Away mode" row in
+  `settings.general.item` behind `ctx.configForms.whileServed(['dsh-remote-approval'])`,
+  writes `away` and `awayUntil` in one atomic `mutate()` (`now + 1h` on, `false`/0 off),
+  shows the deadline and the fail-closed rule, and disables itself (with the reason) when
+  the namespace is read-only or unavailable. The `dsh.client` facet names it through
+  `exports["./client"]`, so no separate host stub is shipped.
+- **`locale/en.json`**, **`locale/zh.json`** — bundle metadata (title + description) for
+  the plugin's Settings entry.
+- **Packaging** — `0.7.0` in `package.json` and `dsh-plugin.json`; `exports["./client"]`,
+  `exports["./locale/*.json"]`, `files` entries for `client/` and `locale/`, the
+  `dsh.client` facet (platform `web`, `immediately`, locale + settings service
+  injections), and the one runtime dependency, `@deepseek-ai/schemastery@3.20.0-alpha.1`
+  — the same version the running DSH installation resolves. `cordis.patch.yml` gains
+  `away: false` + `awayUntil: 0` and documents the live fields.
+- Tests — `test/away.test.js` (13), `test/commands.test.js` (11),
+  `test/config.test.js` (5), and twelve added to `test/plugin.test.js`: live volatile
+  adoption, the `away` field winning over the `armed` seed, the stale deadline closed
+  exactly once, command registration and persistence, `/back` reporting a refused write
+  as runtime-only, the model context lifecycle, the `setAway`/`back` runtime surface,
+  schema-resolved empty optionals reading as "not configured" rather than a broken
+  carrier, an empty `push` beside a configured relay, a misspelled relay address, a
+  volatile update after `dispose()` not re-arming the plugin, a window beyond the
+  timer ceiling that re-arms instead of closing early, the retained push subscription
+  adopted at start, and the away context registering from the plugin context when the
+  inject child never runs.
+
+### Seams tested
+
+- **Away state machine:** durations and clock times resolve in local time and roll to
+  tomorrow when the clock time has passed; the empty input is the 1-hour default; typo-
+  like input and a window over the cap are refused; the expiry timer fires at the
+  deadline, not on a poll; a deadline beyond Node's timer ceiling is scheduled in hops
+  and does not close early; a passed deadline reported at sync does not route and is
+  persisted closed; `dispose()` cancels the timer and stays silent.
+- **Commands:** both definitions and the hint; explicit/default/open-ended arming;
+  refused input persists nothing; a persist that resolves false arms but is reported
+  runtime-only; no paired phone warns that every escalation will be denied; `/back` is
+  safe when already back; the success text names the device and the rounded window.
+- **Config schema:** the schema is readable by the Loader and settings service, exactly
+  `away`/`awayUntil` are volatile, startup wiring stays non-volatile, and the secret
+  fields carry `role('secret')`.
+- **Plugin wiring (fake DSH context):** a live `away` reference arms delivery and a
+  volatile update disarms it without a remount; a written `away: false` beats
+  `armed: true`; a stale deadline is persisted closed exactly once; `/away` and `/back`
+  register, persist the right patches, and unregister on dispose; the model context is
+  registered while away and disposed on return; `setAway`/`back` return `persisted`.
+
+### Test result
+
+```
+node --test --test-isolation=none test/
+tests 169 | pass 169 | fail 0 | skipped 0 | duration ~3.4 s
+```
+
+### Field test (2026-11-29)
+
+Both directions were exercised against the real phone:
+
+- **Away off:** a sandbox-denied write plus its escalated retry produced
+  `approval/asked` 17:00:17 and `approval/decided allowed-once` 17:00:20 — the local
+  card answered in three seconds.
+- **Away on (1 h):** the same pair was asked at 17:04:42. No notification reached the
+  phone; the owner opened the approver (its subscription republished 17:06:27) and
+  tapped Approve, but the host had already failed closed at 17:06:42 — exactly 120 s,
+  the configured `timeoutMs` — so the decision was discarded and the approval logged
+  `rejected`.
+- **Root cause of the missed notification:** the carrier only learns the push
+  subscription from messages it hears after it starts. A host/plugin reload starts with
+  an empty map, and the page republishes only when it loads, so a request raised before
+  that had no push endpoint at all. The wake ping is unaffected, but it needs the
+  optional ntfy app.
+- **Fixes:** the carrier now adopts the newest retained subscription from the relay at
+  start (`transport.read` + `adoptSubscription`, covered by a new carrier test); the
+  approver flips a card to Expired at the sealed deadline and refuses a late tap instead
+  of sending a decision the host will discard.
+
+The fixed host build and phone page were not loaded at the time of writing: the host
+needs a restart/recompose (the management escalation was declined), and the page fix
+needs a GitHub Pages deploy.
+
+### Field test, follow-up (2026-11-29, 17:19–17:39)
+
+The retest after the restart still timed out at exactly 120 s, and the retained decision
+topic explained it:
+
+- 16 envelopes were still on `topicFor('d')`; **every signature verified** with the host
+  key, `issuedAt` matched the relay's receive time to the second (`skewSeconds: 0`), and
+  several arrived **inside** the window — 17:06:11 and 17:06:30 for the 17:04:42 request,
+  and 17:32:57, 17:33:23, 17:33:39 for the 17:32:44 one.
+- The out-of-DSH `test-question` self-test also ended `REJECTED` after 181 s, while three
+  `approve` envelopes for its exact request id were on the relay.
+- A carrier + delivery loopback over the real relay accepted an approve in 2.7 s, and a
+  stream left idle for 120 s still delivered a later publish. So the phone, key, relay
+  and verification were all correct; the host's long-lived decision stream had gone
+  quiet without erroring.
+
+**Fix:** while a decision is pending, the carrier also reads the relay's retained
+decisions every 2 s (`pollDecisions`, `DECISION_POLL_SINCE = 10m`). Both paths go through
+the same `dispatchDecision` → delivery verification → single-use ledger, so a duplicate
+is harmless. Covered by "a decision already on the relay is accepted even when the
+stream stays silent". `timeoutMs` was raised to 300 000 at the owner's request.
+
+**Final retest (17:48:42):** with the polling fallback and the 300 s window loaded, the
+same denied write + escalated retry produced `approval/asked` 17:48:42 and
+`approval/decided allowed-once` 17:49:47 — 65 s from request to a phone approval, and the
+command wrote and removed its test file. The away context was back in the model's
+runtime context ("until 18:47", "300 s"), confirming the prompt fix too.
+
+### Live evidence (installed locally, 2026-11-29)
+
+The bundle was installed into the `web` profile from the checkout (`0.7.0`, `link:`),
+replacing the 0.6.0 GitHub install. In the running profile:
+
+- `cordis_inspect` Config reports the entry with `status: "schema"` and both `away` and
+  `awayUntil` carry `x-cordis.volatile: true`; the pairing key and Push private key carry
+  `x-cordis.role: "secret"`.
+- `cordis_inspect` Client Slots lists `remote-approval` (order 50, active) among the
+  `settings.general.item` occupants, so the browser module loaded, the namespace was
+  served, and the row registered.
+- The plugin's away runtime context appeared in a live session's system context
+  ("The owner is away from this computer with no deadline…"), which proves the
+  `systemPrompt` registration and the legacy `armed: true` seed on a real profile.
+
+Not verified live: flipping the switch on a real page, and a settings write surviving a
+real restart. The later review fixes (the `push: {}` guard, the post-dispose guards, the
+volatile `armed` field the row reads for a legacy profile, and the timer-ceiling hop)
+were written after that install and are covered by the offline suite only; they load on
+the next recomposition or restart. The plugin-management recompose was declined, so the
+profile still runs the first 0.7.0 build until then.
+
+### Still unverified
+
+- **The Settings row's interaction.** No browser run flips the switch or reads a rendered
+  deadline; registration is observed live, but the click path and the visual result are
+  not.
+- **Persistence across a restart.** The settings write is tested against a fake service;
+  nothing automated confirms a written `away`/`awayUntil` survives a real DSH restart.
+- **A phone tap for a request routed by `/away`.** The witnessed physical tap
+  (2026-11-27) used the `armed` seed. The delivery path a `/away` request takes is the
+  same one, but the new switch has not itself carried a request to the phone.
+- **The commands on a live page.** `/away` and `/back` are tested through registered
+  definitions; the slash menu itself was not exercised.
+- **Legacy profiles.** That an existing profile with `armed: true` and no written
+  `away` still routes is covered by a unit test, not by upgrading a real profile.
