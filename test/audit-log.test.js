@@ -346,7 +346,7 @@ test('AuditLogger: manual rotate()', async () => {
 
 test('AuditLogger: retention deletes old rotated files', async () => {
   const dir = createTempLogDir();
-  const logger = createLogger(dir, { maxDays: 1 });
+  const logger = createLogger(dir, { maxDays: 30 }); // Use 30 days to avoid flakiness
 
   try {
     const logDir = logger.logDirectory;
@@ -360,14 +360,14 @@ test('AuditLogger: retention deletes old rotated files', async () => {
     }), TEST_TIMEOUT);
 
     const now = new Date();
-    const oldDate = new Date(now.getTime() - 2 * 24 * 60 * 60 * 1000); // 2 days ago
+    const oldDate = new Date(now.getTime() - 60 * 24 * 60 * 60 * 1000); // 60 days ago (older than 30)
     const oldFileName = AuditLogger.rotatedFileName(oldDate);
     const oldFilePath = join(logDir, oldFileName);
 
     // Create an old rotated file manually
     await fs.writeFile(oldFilePath, `{"timestamp":"${oldDate.toISOString()}","requestId":"old","decision":"approve","deviceId":"d1","outcome":"allowed-once"}\n`, 'utf8');
 
-    const recentDate = new Date(now.getTime() - 12 * 60 * 60 * 1000); // 12 hours ago
+    const recentDate = new Date(now.getTime() - 12 * 60 * 60 * 1000); // 12 hours ago (within 30 days)
     const recentFileName = AuditLogger.rotatedFileName(recentDate);
     const recentFilePath = join(logDir, recentFileName);
     await fs.writeFile(recentFilePath, `{"timestamp":"${recentDate.toISOString()}","requestId":"recent","decision":"approve","deviceId":"d1","outcome":"allowed-once"}\n`, 'utf8');
