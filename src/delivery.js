@@ -193,6 +193,7 @@ export class PairedPhone {
  * device's key before it reaches the carrier; a decision is accepted only when it
  * is a valid signature from a still-paired device, bound to this request, within
  * the TTL, and not already accepted (single-use). Sealing failure fails closed.
+ * Optional rate limiting per device can be enforced before sealing/publishing.
  */
 export class InMemoryDelivery {
   #carrier;
@@ -200,6 +201,8 @@ export class InMemoryDelivery {
   #ledger;
   #ttlMs;
   #armed = false;
+  #rateLimiter;
+  #auditLogger;
 
   /**
    * @param {{
@@ -207,6 +210,8 @@ export class InMemoryDelivery {
    *   registry: import('./pairing.js').DeviceRegistry,
    *   ledger?: import('./ledger.js').AcceptedDecisions,
    *   ttlMs?: number,
+   *   rateLimiter?: { check: (deviceId: string) => boolean },
+   *   auditLogger?: import('./audit-log.js').AuditLogger,
    * }} opts
    */
   constructor({
@@ -214,6 +219,8 @@ export class InMemoryDelivery {
     registry,
     ledger = new AcceptedDecisions(),
     ttlMs = DEFAULT_DECISION_TTL_MS,
+    rateLimiter = null,
+    auditLogger,
   } = {}) {
     if (!carrier || typeof carrier.publish !== 'function' || typeof carrier.onDecision !== 'function') {
       throw new TypeError('InMemoryDelivery requires an InMemoryCarrier-compatible carrier');
@@ -221,10 +228,15 @@ export class InMemoryDelivery {
     if (!registry || typeof registry.pairedDevices !== 'function' || typeof registry.isPaired !== 'function') {
       throw new TypeError('InMemoryDelivery requires a DeviceRegistry-compatible registry');
     }
+    if (rateLimiter !== null && typeof rateLimiter.checkAndRecord !== 'function') {
+      throw new TypeError('InMemoryDelivery rateLimiter must expose checkAndRecord(deviceId) -> boolean');
+    }
     this.#carrier = carrier;
     this.#registry = registry;
     this.#ledger = ledger;
     this.#ttlMs = ttlMs;
+    this.#rateLimiter = rateLimiter;
+    this.#auditLogger = auditLogger;
   }
 
   arm() {
@@ -247,14 +259,61 @@ export class InMemoryDelivery {
    */
   deliver(question, { timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs = this.#ttlMs, signal } = {}) {
     // No paired device: nothing may receive the question, so fail closed at once.
-    const recipients = this.#registry.pairedDevices();
-    if (recipients.length === 0) return Promise.resolve('unavailable');
+    let recipients = this.#registry.pairedDevices();
+    if (recipients.length === 0) {
+      if (this.#auditLogger) {
+        this.#auditLogger.log({
+          timestamp: new Date().toISOString(),
+          requestId: question.requestId,
+          toolName: question.toolName,
+          decision: 'unavailable',
+          deviceId: '',
+          deviceName: undefined,
+          outcome: 'unavailable',
+        }).catch(() => {});
+      }
+      return Promise.resolve('unavailable');
+    }
+
+    // Apply rate limiting: check and record for each recipient, skip those that are rate-limited.
+    if (this.#rateLimiter) {
+      const allowed = recipients.filter((deviceId) => this.#rateLimiter.checkAndRecord(deviceId));
+      // If all recipients are rate-limited, fail closed immediately.
+      if (allowed.length === 0) {
+        if (this.#auditLogger) {
+          this.#auditLogger.log({
+            timestamp: new Date().toISOString(),
+            requestId: question.requestId,
+            toolName: question.toolName,
+            decision: 'unavailable',
+            deviceId: '',
+            deviceName: undefined,
+            outcome: 'unavailable',
+          }).catch(() => {});
+        }
+        return Promise.resolve('unavailable');
+      }
+      recipients = allowed;
+    }
 
     // A replay of an already-accepted request id must never be granted twice.
-    if (this.#ledger.has(question.requestId)) return Promise.resolve('unavailable');
+    if (this.#ledger.has(question.requestId)) {
+      if (this.#auditLogger) {
+        this.#auditLogger.log({
+          timestamp: new Date().toISOString(),
+          requestId: question.requestId,
+          toolName: question.toolName,
+          decision: 'unavailable',
+          deviceId: '',
+          deviceName: undefined,
+          outcome: 'unavailable',
+        }).catch(() => {});
+      }
+      return Promise.resolve('unavailable');
+    }
 
-    // Seal the question for each paired device with that device's own key, so the
-    // carrier only ever carries an opaque blob. A sealing failure fails closed.
+    // Seal the question for each allowed paired device with that device's own key,
+    // so the carrier only ever carries an opaque blob. A sealing failure fails closed.
     let sealedByDevice;
     try {
       sealedByDevice = recipients.map((deviceId) => ({
@@ -262,14 +321,26 @@ export class InMemoryDelivery {
         wire: sealQuestion(this.#registry.keyOf(deviceId), question),
       }));
     } catch {
+      if (this.#auditLogger) {
+        this.#auditLogger.log({
+          timestamp: new Date().toISOString(),
+          requestId: question.requestId,
+          toolName: question.toolName,
+          decision: 'unavailable',
+          deviceId: '',
+          deviceName: undefined,
+          outcome: 'unavailable',
+        }).catch(() => {});
+      }
       return Promise.resolve('unavailable');
     }
 
     return new Promise((resolve) => {
       let settled = false;
       let timer = null;
+      let decisionDeviceId = null;
 
-      const finish = (decision) => {
+      const finish = (decision, deviceId = decisionDeviceId) => {
         if (settled) return;
         settled = true;
         offDecision();
@@ -277,6 +348,22 @@ export class InMemoryDelivery {
         if (timer !== null) {
           clearTimeout(timer);
           timer = null;
+        }
+        // Audit log the decision outcome
+        if (this.#auditLogger) {
+          const deviceName = deviceId ? this.#registry.deviceNameOf(deviceId) : undefined;
+          this.#auditLogger.log({
+            timestamp: new Date().toISOString(),
+            requestId: question.requestId,
+            toolName: question.toolName,
+            decision,
+            deviceId: deviceId ?? '',
+            deviceName,
+            outcome: decision === 'approve' ? 'allowed-once'
+              : decision === 'deny' ? 'rejected'
+              : decision === 'timeout' ? 'cancelled'
+              : 'unavailable',
+          }).catch(() => {}); // Fire-and-forget: audit logging must never block delivery
         }
         resolve(decision);
       };
@@ -291,7 +378,12 @@ export class InMemoryDelivery {
         const verified = verifyEnvelope(key, envelope, { now: Date.now(), ttlMs });
         if (!verified.ok) return;
         if (!this.#ledger.accept(question.requestId)) return;
-        finish(envelope.decision);
+        // Record the decision for rate limiting
+        if (this.#rateLimiter && typeof this.#rateLimiter.record === 'function') {
+          this.#rateLimiter.record(deviceId);
+        }
+        decisionDeviceId = deviceId;
+        finish(envelope.decision, deviceId);
       };
 
       // An abort is not a decision: fail the delivery closed and release the timer.

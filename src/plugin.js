@@ -19,6 +19,8 @@ import { createPhoneAnswerer } from './answerer.js';
 import { createNtfyCarrier, createHttpTransport } from './carrier-ntfy.js';
 import { AwayState, formatAwayUntil } from './away.js';
 import { createAwayCommands } from './commands.js';
+import { DecisionRateLimiter } from './rate-limiter.js';
+import { AuditLogger } from './audit-log.js';
 
 export const inject = ['approval'];
 
@@ -30,10 +32,10 @@ export const inject = ['approval'];
  * @param {import('./types.js').CarrierContract | null} injectedCarrier
  * @param {{ baseUrl?: string } | null} ntfy
  * @param {import('./pairing.js').DeviceRegistry} registry
- * @param {{ ping?: boolean, approvalUrl?: string | null, push?: { publicKey: string, privateKey: string, subject?: string } | null }} [notification]
+ * @param {{ ping?: boolean, approvalUrl?: string | null, push?: { publicKey: string, privateKey: string, subject?: string } | null, auditLogger?: import('./audit-log.js').AuditLogger }} [notification]
  * @returns {import('./types.js').CarrierContract}
  */
-function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approvalUrl = null, push = null } = {}) {
+function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approvalUrl = null, push = null, auditLogger = null } = {}) {
   if (injectedCarrier != null) {
     if (typeof injectedCarrier.publish !== 'function' || typeof injectedCarrier.onDecision !== 'function') {
       throw new TypeError('apply(ctx, config): config.carrier must expose publish() and onDecision()');
@@ -62,6 +64,7 @@ function resolveCarrier(injectedCarrier, ntfy, registry, { ping = true, approval
         registry,
         ping: ping === false ? false : { click: approvalUrl ?? undefined },
         push: pushConfigured ? { vapid: { publicKey: push.publicKey, privateKey: push.privateKey }, subject: push.subject } : undefined,
+        auditLogger,
       });
     }
   }
@@ -97,20 +100,24 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  *   awayUntil?: number | { get: () => unknown },
  *   timeoutMs?: number,
  *   ttlMs?: number,
- *   pairing?: { deviceId: string, key: string },
+ *   pairing?: { deviceId: string, key: string, deviceName?: string } | Array<{ deviceId: string, key: string, deviceName?: string }>,
  *   phoneBehavior?: 'approve' | 'deny' | 'ignore',
  *   ntfy?: { baseUrl?: string },
  *   carrier?: import('./types.js').CarrierContract,
  *   approvalUrl?: string,
  *   ping?: boolean,
  *   push?: { publicKey: string, privateKey: string, subject?: string },
+ *   rateLimit?: { maxDecisionsPerMinute?: number },
+ *   auditLog?: { path?: string, maxSize?: number, maxDays?: number },
  * }} [config]
  *   `pairing` is a pre-provisioned identity (arrived out of band); when present it
  *   is registered and the carrier is started. With the in-memory/injected demo
  *   carrier a scripted `PairedPhone` is also attached; with `config.ntfy` the real
  *   phone answers, so no stand-in is attached (it would be an instance on the
  *   wrong side of the carrier). `phoneBehavior` is the scripted stand-in's
- *   behavior (default `'approve'`).
+ *   behavior (default `'approve'`). `pairing` may be a single object or an array;
+ *   each entry may include an optional `deviceName` which is stored in the
+ *   registry and surfaced via `pairedDevicesWithNames()`.
  *   `ntfy` wires the real carrier: `createNtfyCarrier({ transport:
  *   createHttpTransport({ baseUrl: ntfy.baseUrl }), registry })`, started for the
  *   paired device. `carrier` injects an already-built carrier instead (tests, or a
@@ -122,6 +129,8 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  *   `ttlMs` defaults to `timeoutMs + 5s` (see `resolveDecisionTtlMs`).
  *   `away`/`awayUntil` may arrive as live volatile references from a declared
  *   Config schema; a plain boolean/number keeps the offline and test path.
+ *   `auditLog` configures audit logging: `path` (default './audit.log.jsonl'),
+ *   `maxSize` (default 10MB), `maxDays` (default 30).
  * @param {{
  *   on: (event: string, listener: import('./types.js').ApprovalAnswerer, options?: { prepend?: boolean }) => (() => void) | { dispose: () => void },
  *   get?: (name: string) => unknown,
@@ -134,7 +143,7 @@ export function resolveDecisionTtlMs({ timeoutMs = DEFAULT_TIMEOUT_MS, ttlMs } =
  *   entry id used as the settings namespace.
  * @returns {((() => void) & {
  *   pair: () => { deviceId: string, key: string },
- *   register: (identity: { deviceId: string, key: string }) => { deviceId: string, key: string },
+ *   register: (identity: { deviceId: string, key: string, deviceName?: string }) => { deviceId: string, key: string },
  *   attachPhone: (identity: { deviceId: string, key: string }, behavior?: 'approve' | 'deny' | 'ignore') => (() => void),
  *   revoke: (deviceId: string) => void,
  *   revokeAll: () => void,
@@ -164,6 +173,8 @@ export function apply(ctx, config = {}) {
     approvalUrl = null,
     ping = true,
     push = null,
+    rateLimit = null,
+    auditLog = null,
   } = config;
 
   // A disabled plugin stays out of the waterfall entirely.
@@ -279,7 +290,20 @@ export function apply(ctx, config = {}) {
 
   const registry = new DeviceRegistry();
   const decisionTtlMs = resolveDecisionTtlMs({ timeoutMs, ttlMs });
-  const carrier = resolveCarrier(injectedCarrier, ntfy, registry, { ping, approvalUrl, push });
+  
+  // Create audit logger if configured
+  const auditLogger = auditLog && typeof auditLog === 'object'
+    ? new AuditLogger({
+        path: auditLog.path,
+        maxSize: auditLog.maxSize,
+        maxDays: auditLog.maxDays,
+      })
+    : null;
+  
+  const carrier = resolveCarrier(injectedCarrier, ntfy, registry, { ping, approvalUrl, push, auditLogger });
+  const rateLimiter = rateLimit && typeof rateLimit.maxDecisionsPerMinute === 'number'
+    ? new DecisionRateLimiter({ maxPerMinute: rateLimit.maxDecisionsPerMinute })
+    : null;
   const attached = new Map(); // deviceId -> detach
 
   /**
@@ -319,18 +343,31 @@ export function apply(ctx, config = {}) {
   // never put on the carrier. Without one the registry stays empty and delivery
   // fails closed. A declared Config schema resolves an absent optional object to
   // `{}`, so require the two identity fields rather than the object itself.
-  if (pairing?.deviceId && pairing?.key) {
-    const identity = registry.register({ deviceId: pairing.deviceId, key: pairing.key });
+  // `pairing` may be a single object or an array; each entry may include an
+  // optional `deviceName` which is stored in the registry.
+  const pairings = Array.isArray(pairing) ? pairing : (pairing ? [pairing] : []);
+  for (const p of pairings) {
+    if (p?.deviceId && p?.key) {
+      registry.register({ deviceId: p.deviceId, key: p.key, deviceName: p.deviceName });
+    }
+  }
+  if (pairings.length > 0) {
     startCarrier();
     // The scripted stand-in answers on the same carrier instance, which only the
     // in-memory (or an injected demo) carrier supports. Over ntfy the real phone
     // is external: attaching a host-side stand-in would call phone-mode methods
     // on a host-mode carrier.
-    if (ntfy == null) attachPhone(identity, phoneBehavior);
+    if (ntfy == null) {
+      for (const p of pairings) {
+        if (p?.deviceId && p?.key) {
+          attachPhone({ deviceId: p.deviceId, key: p.key }, phoneBehavior);
+        }
+      }
+    }
   }
 
   const ledger = new AcceptedDecisions();
-  const delivery = new InMemoryDelivery({ carrier, registry, ledger, ttlMs: decisionTtlMs });
+  const delivery = new InMemoryDelivery({ carrier, registry, ledger, ttlMs: decisionTtlMs, rateLimiter, auditLogger });
   if (away.on) delivery.arm();
   away.onChange(applyAway);
 
@@ -438,6 +475,7 @@ export function apply(ctx, config = {}) {
     revokeAll,
     isPaired: (deviceId) => registry.isPaired(deviceId),
     pairedDevices: () => registry.pairedDevices(),
+    pairedDevicesWithNames: () => registry.pairedDevicesWithNames(),
     /** @returns {{ on: boolean, until: number }} the current away state */
     away: () => ({ on: away.on, until: away.until }),
     /**

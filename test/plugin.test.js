@@ -7,6 +7,11 @@ import { withDeadline } from './helpers.js';
 
 const ESCALATION_REASON = 'escalate sandbox to danger-full-access: build';
 const PAIRING = Object.freeze({ deviceId: 'phone-1', key: 'stand-in-key-1' });
+const PAIRING_WITH_NAME = Object.freeze({ deviceId: 'phone-1', key: 'stand-in-key-1', deviceName: 'Alice iPhone' });
+const PAIRINGS_ARRAY = Object.freeze([
+  { deviceId: 'phone-1', key: 'stand-in-key-1', deviceName: 'Alice iPhone' },
+  { deviceId: 'phone-2', key: 'stand-in-key-2', deviceName: 'Bob iPad' },
+]);
 
 function fakeCtx({ services = {} } = {}) {
   const calls = [];
@@ -320,6 +325,77 @@ test('register() adopts an out-of-band identity and requires a key', () => {
   const identity = control.register({ deviceId: 'phone-x', key: 'k-1' });
   assert.deepEqual(identity, { deviceId: 'phone-x', key: 'k-1' });
   assert.equal(control.isPaired('phone-x'), true);
+  control();
+});
+
+// ---------------------------------------------------------------------------
+// Array pairing config (T1b): multiple pre-provisioned devices with deviceName
+// ---------------------------------------------------------------------------
+test('pairing as array registers multiple devices with deviceNames', async () => {
+  const { ctx, calls } = fakeCtx();
+  const control = apply(ctx, {
+    enabled: true,
+    armed: true,
+    timeoutMs: 40,
+    pairing: PAIRINGS_ARRAY,
+    phoneBehavior: 'approve',
+  });
+
+  // Both devices should be paired
+  assert.equal(control.isPaired('phone-1'), true);
+  assert.equal(control.isPaired('phone-2'), true);
+  assert.equal(control.pairedDevices().length, 2);
+
+  // pairedDevicesWithNames should return rich objects
+  const withNames = control.pairedDevicesWithNames();
+  assert.equal(withNames.length, 2);
+  assert.deepEqual(withNames.find(d => d.deviceId === 'phone-1')?.deviceName, 'Alice iPhone');
+  assert.deepEqual(withNames.find(d => d.deviceId === 'phone-2')?.deviceName, 'Bob iPad');
+
+  // First device grants
+  const outcome = await calls[0].listener(
+    Object.freeze({ toolName: 'fs.write', reason: ESCALATION_REASON }),
+    async () => 'next-not-called',
+  );
+  assert.equal(outcome, 'allowed-once');
+  control();
+});
+
+test('single pairing object still works (backward compat)', async () => {
+  const { ctx, calls } = fakeCtx();
+  const control = apply(ctx, {
+    enabled: true,
+    armed: true,
+    timeoutMs: 40,
+    pairing: PAIRING_WITH_NAME,
+    phoneBehavior: 'approve',
+  });
+
+  assert.equal(control.isPaired('phone-1'), true);
+  const withNames = control.pairedDevicesWithNames();
+  assert.equal(withNames.length, 1);
+  assert.deepEqual(withNames[0].deviceName, 'Alice iPhone');
+
+  const outcome = await calls[0].listener(
+    Object.freeze({ toolName: 'fs.write', reason: ESCALATION_REASON }),
+    async () => 'next-not-called',
+  );
+  assert.equal(outcome, 'allowed-once');
+  control();
+});
+
+test('pairing array with deviceName is passed to register control surface', async () => {
+  const { ctx, calls } = fakeCtx();
+  const control = apply(ctx, { enabled: true, armed: true, timeoutMs: 40 });
+
+  // Register multiple via array - register() returns { deviceId, key } (deviceName stored internally)
+  const identities = control.register({ deviceId: 'phone-a', key: 'k-a', deviceName: 'Device A' });
+  assert.deepEqual(identities, { deviceId: 'phone-a', key: 'k-a' });
+
+  // pairedDevicesWithNames includes the name
+  const withNames = control.pairedDevicesWithNames();
+  assert.ok(withNames.some(d => d.deviceId === 'phone-a' && d.deviceName === 'Device A'));
+
   control();
 });
 

@@ -16,7 +16,7 @@ import { randomBytes } from 'node:crypto';
  * Neither method touches a carrier.
  */
 export class DeviceRegistry {
-  /** @type {Map<string, string>} deviceId -> stand-in pairing key */
+  /** @type {Map<string, { key: string, deviceName?: string }>} deviceId -> { key, deviceName? } */
   #devices = new Map();
   #nextDeviceNumber = 0;
 
@@ -25,14 +25,15 @@ export class DeviceRegistry {
    * Skips any id already taken by a pre-registered device. The key is returned to
    * the caller only: nothing is published anywhere.
    *
+   * @param {{ deviceName?: string }} [options]
    * @returns {{ deviceId: string, key: string }}
    */
-  pair() {
+  pair({ deviceName } = {}) {
     let deviceId;
     do {
       deviceId = `device-${++this.#nextDeviceNumber}`;
     } while (this.#devices.has(deviceId));
-    return this.register({ deviceId, key: this.#makeKey() });
+    return this.register({ deviceId, key: this.#makeKey(), deviceName });
   }
 
   /**
@@ -40,17 +41,20 @@ export class DeviceRegistry {
    * mints keys, so a malformed config cannot "pair" a device the phone never
    * received a key for (a phantom the phone could never authenticate).
    *
-   * @param {{ deviceId: string, key: string }} identity
+   * @param {{ deviceId: string, key: string, deviceName?: string }} identity
    * @returns {{ deviceId: string, key: string }} the registered identity
    */
-  register({ deviceId, key } = {}) {
+  register({ deviceId, key, deviceName } = {}) {
     if (typeof deviceId !== 'string' || deviceId.length === 0) {
       throw new TypeError('DeviceRegistry.register({ deviceId }): deviceId must be a non-empty string');
     }
     if (typeof key !== 'string' || key.length === 0) {
       throw new TypeError('DeviceRegistry.register({ key }): key must be a non-empty string');
     }
-    this.#devices.set(deviceId, key);
+    if (deviceName !== undefined && typeof deviceName !== 'string') {
+      throw new TypeError('DeviceRegistry.register({ deviceName }): deviceName must be a string if provided');
+    }
+    this.#devices.set(deviceId, { key, deviceName });
     return { deviceId, key };
   }
 
@@ -71,13 +75,36 @@ export class DeviceRegistry {
   }
 
   /**
+   * The carrier-facing view of the registry with optional device names.
+   * @returns {Array<{ deviceId: string, deviceName?: string }>}
+   */
+  pairedDevicesWithNames() {
+    const result = [];
+    for (const [deviceId, { deviceName }] of this.#devices) {
+      result.push({ deviceId, deviceName });
+    }
+    return result;
+  }
+
+  /**
    * The host's stored shared key for a paired device, used to verify a decision
    * envelope. Returns `undefined` once the device is revoked.
    * @param {string} deviceId
    * @returns {string | undefined}
    */
   keyOf(deviceId) {
-    return this.#devices.get(deviceId);
+    const entry = this.#devices.get(deviceId);
+    return entry?.key;
+  }
+
+  /**
+   * The device's optional display name, for notifications.
+   * @param {string} deviceId
+   * @returns {string | undefined}
+   */
+  deviceNameOf(deviceId) {
+    const entry = this.#devices.get(deviceId);
+    return entry?.deviceName;
   }
 
   /**

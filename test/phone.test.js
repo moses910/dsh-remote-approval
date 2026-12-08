@@ -231,6 +231,59 @@ test('signEnvelope uses the canonical field order and validates its input', asyn
 });
 
 // ---------------------------------------------------------------------------
+// deviceName handling
+// ---------------------------------------------------------------------------
+test('phone parsePairingPayload extracts deviceName from identity', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  // The parsePairingPayload function is not exported, so we test via source inspection
+  // that it handles deviceName. A more thorough test would require a DOM environment.
+  assert.match(app, /identity\.deviceName/, 'parsePairingPayload must read deviceName from identity');
+  assert.match(app, /out\.deviceName = identity\.deviceName\.trim\(\)/, 'parsePairingPayload must trim and assign deviceName');
+});
+
+test('phone loadPairing/savePairing persist deviceName', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  // Check that loadPairing reads deviceName from storage
+  assert.match(app, /const \{ baseUrl, deviceId, key, vapidPublicKey, deviceName \} = stored;/, 'loadPairing must destructure deviceName');
+  assert.match(app, /deviceName: deviceName\.trim\(\)/, 'loadPairing must include trimmed deviceName in returned object');
+  // Check that savePairing writes deviceName to storage
+  assert.match(app, /const \{ baseUrl, deviceId, key, vapidPublicKey, deviceName \} = value;/, 'savePairing must destructure deviceName');
+  assert.match(app, /JSON\.stringify\(\{ baseUrl, deviceId, key, vapidPublicKey, deviceName \}\)/, 'savePairing must persist deviceName');
+});
+
+test('phone readForm accepts deviceName from payload', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  assert.match(app, /fromPayload\.deviceName \? \{ deviceName: fromPayload\.deviceName \} : \{\}/, 'readForm must spread deviceName from payload');
+});
+
+test('phone connect() status shows deviceName when present', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  assert.match(app, /const displayName = p\.deviceName \? `\$\{p\.deviceName\} \(\$\{p\.deviceId\}\)` : p\.deviceId;/, 'connect must format status with deviceName');
+  assert.match(app, /setStatus\(`Listening as \$\{displayName\}`\)/, 'connect must set status with displayName');
+});
+
+test('phone renderQuestion shows deviceName in meta line', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  assert.match(app, /const p = pairing;/, 'renderQuestion must access current pairing');
+  assert.match(app, /const deviceDisplay = p\?\./, 'renderQuestion must build deviceDisplay from pairing');
+  assert.match(app, /kindLabel\.textContent = `Sandbox escalation · \$\{deviceDisplay\}`;/, 'renderQuestion must include deviceDisplay in meta label');
+});
+
+test('phone adoptPairing shows deviceName field in form when present', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  assert.match(app, /if \(value\.deviceName\) \{/, 'adoptPairing must check for deviceName');
+  assert.match(app, /el\.deviceName\.value = value\.deviceName;/, 'adoptPairing must populate deviceName field');
+  assert.match(app, /el\.deviceNameLabel\.hidden = false;/, 'adoptPairing must show deviceName label');
+  assert.match(app, /el\.deviceNameLabel\.hidden = true;/, 'adoptPairing must hide deviceName label when absent');
+});
+
+test('phone forget handler hides deviceName field', async () => {
+  const app = await readFile(new URL('../phone/app.js', import.meta.url), 'utf8');
+  const forgetHandler = app.slice(app.indexOf('el.forget.addEventListener'));
+  assert.match(forgetHandler.slice(0, 500), /el\.deviceNameLabel\.hidden = true;/, 'forget must hide deviceName label');
+});
+
+// ---------------------------------------------------------------------------
 // Browser-only constraints
 // ---------------------------------------------------------------------------
 test('phone/ uses browser globals only (no Node-only imports, no DOM in crypto.js or urls.js)', async () => {

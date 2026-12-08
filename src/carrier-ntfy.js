@@ -76,6 +76,25 @@ export function notificationBody(question) {
 }
 
 /**
+ * Build the Web Push notification payload object.
+ * Exported for testing so the payload shape can be verified without encryption.
+ *
+ * @param {{ requestId?: string, toolName?: string, reason?: string }} question
+ * @param {string | undefined} deviceName optional device display name
+ * @param {string | undefined} clickUrl optional approver URL
+ * @returns {{ title: string, body: string, requestId: string | undefined, url: string | undefined, deviceName: string | undefined }}
+ */
+export function notificationPayload(question, deviceName, clickUrl) {
+  return {
+    title: deviceName ? `DSH approval requested (${deviceName})` : DEFAULT_PING_TITLE,
+    body: notificationBody(question),
+    requestId: question?.requestId,
+    url: clickUrl,
+    deviceName,
+  };
+}
+
+/**
  * Derive the ntfy topic for one direction of one pairing.
  *
  * ```
@@ -168,6 +187,7 @@ function parsePayload(message) {
  *   identity?: { deviceId?: string, key: string },
  *   ping?: false | { title?: string, body?: string, click?: string, priority?: string, tags?: string[] },
  *   push?: { vapid: { publicKey: string, privateKey: string }, subject?: string },
+ *   auditLogger?: import('./audit-log.js').AuditLogger,
  * }} opts
  *   `ping` (host mode only) also publishes a contentless ntfy notification to
  *   `topicFor('p', key)` for every question, so the ntfy mobile app can wake the
@@ -176,8 +196,9 @@ function parsePayload(message) {
  *   `push` (host mode only) enables Web Push: the carrier listens on
  *   `topicFor('s', key)` for each device's subscription and `notify()` uses it, so
  *   the approver itself can notify a locked phone without a second app.
+ *   `auditLogger` (optional) receives audit entries for wake pings and decisions.
  */
-export function createNtfyCarrier({ transport, registry, identity, ping, push } = {}) {
+export function createNtfyCarrier({ transport, registry, identity, ping, push, auditLogger } = {}) {
   if (!transport || typeof transport.publish !== 'function' || typeof transport.subscribe !== 'function') {
     throw new TypeError('createNtfyCarrier({ transport }): transport must expose publish() and subscribe()');
   }
@@ -216,8 +237,8 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
       }
     : null;
   if (host) {
-    if (typeof registry.keyOf !== 'function' || typeof registry.pairedDevices !== 'function') {
-      throw new TypeError('createNtfyCarrier({ registry }): registry must expose keyOf() and pairedDevices()');
+    if (typeof registry.keyOf !== 'function' || typeof registry.pairedDevices !== 'function' || typeof registry.deviceNameOf !== 'function') {
+      throw new TypeError('createNtfyCarrier({ registry }): registry must expose keyOf(), pairedDevices() and deviceNameOf()');
     }
   }
   if (phone) {
@@ -261,6 +282,24 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     if (!envelope || typeof envelope.requestId !== 'string') return;
     const handler = pending.get(envelope.requestId);
     if (!handler) return;
+    
+    // Audit log the decision before handing to the delivery layer
+    if (auditLogger) {
+      const deviceName = registry.deviceNameOf(deviceId);
+      const decision = envelope.decision;
+      auditLogger.log({
+        timestamp: new Date().toISOString(),
+        requestId: envelope.requestId,
+        toolName: undefined, // Tool name not available in decision envelope
+        decision: decision === 'approve' ? 'approve' : decision === 'deny' ? 'deny' : 'timeout',
+        deviceId,
+        deviceName,
+        outcome: decision === 'approve' ? 'allowed-once'
+          : decision === 'deny' ? 'rejected'
+          : 'cancelled',
+      }).catch(() => {}); // Fire-and-forget
+    }
+    
     handler(deviceId, /** @type {Record<string, unknown>} */ (envelope));
   }
 
@@ -520,15 +559,37 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     const key = registry.keyOf(deviceId);
     if (typeof key !== 'string' || key.length === 0) return;
 
+    // Get device name for personalized notifications (backward compat: may be undefined)
+    const deviceName = registry.deviceNameOf(deviceId);
+
     // The ping stays contentless on purpose: the ntfy app renders a notification from
     // the title and body alone, and nothing about the operation is in it.
     if (wake) {
-      transport.publish(topicFor('p', key), wake.body, {
-        title: wake.title,
+      const pingTitle = deviceName
+        ? `${wake.title} (${deviceName})`
+        : wake.title;
+      const pingBody = deviceName
+        ? `A sandbox escalation is waiting for your decision on ${deviceName}. Open the approver to review it.`
+        : wake.body;
+      transport.publish(topicFor('p', key), pingBody, {
+        title: pingTitle,
         click: wake.click,
         priority: wake.priority,
         tags: wake.tags,
       });
+
+      // Audit log the wake ping
+      if (auditLogger) {
+        auditLogger.log({
+          timestamp: new Date().toISOString(),
+          requestId: question.requestId ?? '',
+          toolName: question.toolName,
+          decision: 'timeout', // Wake ping is a notification, not a decision
+          deviceId,
+          deviceName,
+          outcome: 'cancelled', // Notification sent, awaiting decision
+        }).catch(() => {}); // Fire-and-forget
+      }
     }
 
     if (!push) return;
@@ -540,12 +601,7 @@ export function createNtfyCarrier({ transport, registry, identity, ping, push } 
     }
     if (!subscription) return;
 
-    const payload = JSON.stringify({
-      title: DEFAULT_PING_TITLE,
-      body: notificationBody(question),
-      requestId: question?.requestId,
-      url: wake?.click,
-    });
+    const payload = JSON.stringify(notificationPayload(question, deviceName, wake?.click));
     const send = (target) =>
       sendPush({
         subscription: target,

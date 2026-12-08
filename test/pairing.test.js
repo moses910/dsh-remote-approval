@@ -147,3 +147,82 @@ test('keyOf() exposes the stored key only while the device is paired', () => {
   registry.revoke(payload.deviceId);
   assert.equal(registry.keyOf(payload.deviceId), undefined);
 });
+
+test('register() accepts optional deviceName and stores it', () => {
+  const registry = new DeviceRegistry();
+  registry.register({ deviceId: 'device-1', key: 'stand-in-key-1', deviceName: 'My Phone' });
+
+  assert.equal(registry.isPaired('device-1'), true);
+  assert.equal(registry.keyOf('device-1'), 'stand-in-key-1');
+  assert.deepEqual(registry.pairedDevicesWithNames(), [{ deviceId: 'device-1', deviceName: 'My Phone' }]);
+});
+
+test('register() works without deviceName (backward compat)', () => {
+  const registry = new DeviceRegistry();
+  registry.register({ deviceId: 'device-1', key: 'stand-in-key-1' });
+
+  assert.deepEqual(registry.pairedDevicesWithNames(), [{ deviceId: 'device-1', deviceName: undefined }]);
+});
+
+test('pair() accepts optional deviceName', () => {
+  const registry = new DeviceRegistry();
+  const payload = registry.pair({ deviceName: 'Tablet' });
+
+  assert.equal(registry.isPaired(payload.deviceId), true);
+  assert.deepEqual(registry.pairedDevicesWithNames(), [{ deviceId: payload.deviceId, deviceName: 'Tablet' }]);
+});
+
+test('pairedDevicesWithNames() returns names for all registered devices', () => {
+  const registry = new DeviceRegistry();
+  registry.register({ deviceId: 'device-1', key: 'key-1', deviceName: 'Phone' });
+  registry.register({ deviceId: 'device-2', key: 'key-2' }); // no name
+  registry.pair({ deviceName: 'Watch' });
+
+  const withNames = registry.pairedDevicesWithNames();
+  assert.equal(withNames.length, 3);
+  assert.ok(withNames.some(d => d.deviceId === 'device-1' && d.deviceName === 'Phone'));
+  assert.ok(withNames.some(d => d.deviceId === 'device-2' && d.deviceName === undefined));
+  assert.ok(withNames.some(d => d.deviceName === 'Watch'));
+});
+
+test('pairedDevices() still returns string[] for backward compat', () => {
+  const registry = new DeviceRegistry();
+  registry.register({ deviceId: 'device-1', key: 'key-1', deviceName: 'Phone' });
+  registry.pair({ deviceName: 'Tablet' });
+
+  const devices = registry.pairedDevices();
+  assert.ok(Array.isArray(devices));
+  assert.equal(typeof devices[0], 'string');
+  assert.ok(devices.includes('device-1'));
+});
+
+test('revoke() removes device from pairedDevicesWithNames()', () => {
+  const registry = new DeviceRegistry();
+  registry.register({ deviceId: 'device-1', key: 'key-1', deviceName: 'Phone' });
+  registry.register({ deviceId: 'device-2', key: 'key-2', deviceName: 'Tablet' });
+
+  registry.revoke('device-1');
+
+  assert.deepEqual(registry.pairedDevicesWithNames(), [{ deviceId: 'device-2', deviceName: 'Tablet' }]);
+});
+
+test('revokeAll() clears pairedDevicesWithNames()', () => {
+  const registry = new DeviceRegistry();
+  registry.register({ deviceId: 'device-1', key: 'key-1', deviceName: 'Phone' });
+  registry.pair({ deviceName: 'Tablet' });
+
+  registry.revokeAll();
+
+  assert.deepEqual(registry.pairedDevicesWithNames(), []);
+  assert.equal(registry.size, 0);
+});
+
+test('register() throws if deviceName is not a string', () => {
+  const registry = new DeviceRegistry();
+
+  assert.throws(
+    () => registry.register({ deviceId: 'device-1', key: 'key-1', deviceName: 123 }),
+    /deviceName must be a string/
+  );
+  assert.equal(registry.size, 0);
+});

@@ -16,6 +16,8 @@
  * @property {string} [callId] Stable per-tool-call id when the host supplies one.
  * @property {string} [reason] Machine-facing justification. A sandbox escalation
  *   sets this to `escalate sandbox to <mode>: <justification>`.
+ * @property {string} [approvalKind] Machine-facing kind. A sandbox escalation
+ *   sets this to `'sandbox-escalation'`. Preferred over `reason` prefix matching.
  * @property {{ readonly en: string, readonly [locale: string]: string }} [displayReason]
  *   Localized human-facing copy. An object keyed by locale, never a plain string.
  * @property {AbortSignal} [signal] Aborted when the request is no longer wanted.

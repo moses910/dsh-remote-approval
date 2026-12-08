@@ -11,7 +11,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createECDH, createHash, randomBytes } from 'node:crypto';
 
-import { topicFor, createNtfyCarrier, createHttpTransport, DEFAULT_PING_BODY, DEFAULT_PING_TITLE, notificationBody } from '../src/carrier-ntfy.js';
+import { topicFor, createNtfyCarrier, createHttpTransport, DEFAULT_PING_BODY, DEFAULT_PING_TITLE, notificationBody, notificationPayload } from '../src/carrier-ntfy.js';
 import { InMemoryCarrier, InMemoryDelivery, PairedPhone } from '../src/delivery.js';
 import { DeviceRegistry } from '../src/pairing.js';
 import { createEnvelope, signEnvelope, verifyEnvelope } from '../src/decision.js';
@@ -560,6 +560,73 @@ test('a host publish with ping enabled posts a contentless notification to the p
   }
 });
 
+test('notify() includes deviceName in wake ping title and body when device has a name', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-named', key: KEY, deviceName: 'iPhone 15 Pro' });
+  const transport = new FakeTransport();
+  const carrier = createNtfyCarrier({
+    transport,
+    registry,
+    ping: { click: 'https://approver.example.test/phone/' },
+  });
+
+  await carrier.notify(device.deviceId, QUESTION);
+
+  const pingPosts = transport.published.filter(({ topic }) => topic === topicFor('p', KEY));
+  assert.equal(pingPosts.length, 1, 'exactly one wake ping per notification');
+  assert.equal(pingPosts[0].options.title, 'DSH approval requested (iPhone 15 Pro)', 'title includes deviceName');
+  assert.equal(
+    pingPosts[0].payload,
+    'A sandbox escalation is waiting for your decision on iPhone 15 Pro. Open the approver to review it.',
+    'body includes deviceName'
+  );
+});
+
+test('notify() falls back to default title/body when device has no name (backward compat)', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-unnamed', key: KEY });
+  const transport = new FakeTransport();
+  const carrier = createNtfyCarrier({
+    transport,
+    registry,
+    ping: { click: 'https://approver.example.test/phone/' },
+  });
+
+  await carrier.notify(device.deviceId, QUESTION);
+
+  const pingPosts = transport.published.filter(({ topic }) => topic === topicFor('p', KEY));
+  assert.equal(pingPosts.length, 1);
+  assert.equal(pingPosts[0].options.title, DEFAULT_PING_TITLE, 'title falls back to default');
+  assert.equal(pingPosts[0].payload, DEFAULT_PING_BODY, 'body falls back to default');
+});
+
+test('notificationPayload includes deviceName in title and deviceName field when provided', () => {
+  const payload = notificationPayload(QUESTION, 'Pixel 8', 'https://approver.example.test/');
+  assert.equal(payload.title, 'DSH approval requested (Pixel 8)');
+  assert.equal(payload.deviceName, 'Pixel 8');
+  assert.equal(payload.body, notificationBody(QUESTION));
+  assert.equal(payload.requestId, QUESTION.requestId);
+  assert.equal(payload.url, 'https://approver.example.test/');
+});
+
+test('notificationPayload falls back to default title and omits deviceName when not provided', () => {
+  const payload = notificationPayload(QUESTION, undefined, 'https://approver.example.test/');
+  assert.equal(payload.title, DEFAULT_PING_TITLE);
+  assert.equal(payload.deviceName, undefined);
+  assert.equal(payload.body, notificationBody(QUESTION));
+  assert.equal(payload.requestId, QUESTION.requestId);
+  assert.equal(payload.url, 'https://approver.example.test/');
+});
+
+test('notificationPayload handles missing question fields gracefully', () => {
+  const payload = notificationPayload({}, 'Test Device', undefined);
+  assert.equal(payload.title, 'DSH approval requested (Test Device)');
+  assert.equal(payload.deviceName, 'Test Device');
+  assert.equal(payload.body, '(tool not named)');
+  assert.equal(payload.requestId, undefined);
+  assert.equal(payload.url, undefined);
+});
+
 test('ping can be switched off, and phone mode refuses to own one', async () => {
   const registry = new DeviceRegistry();
   const device = registry.register({ deviceId: 'device-quiet', key: KEY });
@@ -851,5 +918,155 @@ test('a malformed subscription message is ignored rather than trusted', async ()
   transport.publish(topicFor('s', KEY), 'not json at all');
   transport.publish(topicFor('s', KEY), JSON.stringify({ subscription: { endpoint: 'https://push.example.test/x', keys: { p256dh: 1 } } }));
   assert.equal(carrier.pushSubscriptionCount, 0, 'an incomplete subscription must not be stored');
+  carrier.stop();
+});
+
+// ---------------------------------------------------------------------------
+// T3b: audit log integration for ntfy carrier
+// ---------------------------------------------------------------------------
+
+/** Creates a mock audit logger that collects entries in an array. */
+function createMockAuditLogger() {
+  const entries = [];
+  return {
+    entries,
+    log(entry) {
+      entries.push(entry);
+      return Promise.resolve();
+    },
+  };
+}
+
+test('createNtfyCarrier accepts auditLogger option', () => {
+  const registry = new DeviceRegistry();
+  const transport = new FakeTransport();
+  const auditLogger = createMockAuditLogger();
+
+  assert.doesNotThrow(() => createNtfyCarrier({ transport, registry, auditLogger }));
+  assert.doesNotThrow(() => createNtfyCarrier({ transport, registry, auditLogger: null }));
+  assert.doesNotThrow(() => createNtfyCarrier({ transport, registry }));
+});
+
+test('ntfy carrier logs audit entry on wake ping via notify()', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-ping', key: KEY });
+  const transport = new FakeTransport();
+  const auditLogger = createMockAuditLogger();
+  const carrier = createNtfyCarrier({ transport, registry, ping: { click: 'https://approver.example.test/' }, auditLogger });
+
+  await carrier.notify(device.deviceId, QUESTION);
+
+  // Find the audit entry for the wake ping
+  const pingEntries = auditLogger.entries.filter((e) => e.decision === 'timeout' && e.outcome === 'cancelled');
+  assert.equal(pingEntries.length, 1);
+  const entry = pingEntries[0];
+  assert.equal(entry.requestId, QUESTION.requestId);
+  assert.equal(entry.toolName, QUESTION.toolName);
+  assert.equal(entry.deviceId, device.deviceId);
+  assert.equal(entry.deviceName, undefined);
+});
+
+test('ntfy carrier logs audit entry with deviceName on wake ping', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-named', key: KEY, deviceName: 'iPhone 15 Pro' });
+  const transport = new FakeTransport();
+  const auditLogger = createMockAuditLogger();
+  const carrier = createNtfyCarrier({ transport, registry, ping: { click: 'https://approver.example.test/' }, auditLogger });
+
+  await carrier.notify(device.deviceId, QUESTION);
+
+  const pingEntries = auditLogger.entries.filter((e) => e.decision === 'timeout' && e.outcome === 'cancelled');
+  assert.equal(pingEntries.length, 1);
+  const entry = pingEntries[0];
+  assert.equal(entry.deviceName, 'iPhone 15 Pro');
+});
+
+test('ntfy carrier logs audit entry on decision via dispatchDecision', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-decision', key: KEY });
+  const transport = new FakeTransport({ eventShape: true });
+  const auditLogger = createMockAuditLogger();
+  const carrier = createNtfyCarrier({ transport, registry, auditLogger });
+  
+  carrier.start();
+  
+  // Register a decision handler
+  const seen = [];
+  carrier.onDecision('req-decision', (deviceId, envelope) => seen.push({ deviceId, envelope }));
+  
+  // Simulate a decision arriving on the transport
+  const envelope = signEnvelope(KEY, createEnvelope({ requestId: 'req-decision', decision: 'approve' }));
+  transport.publish(topicFor('d', KEY), JSON.stringify(envelope));
+  
+  // Wait for the decision to be processed
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  
+  // Check audit log
+  const decisionEntries = auditLogger.entries.filter((e) => e.decision === 'approve');
+  assert.equal(decisionEntries.length, 1);
+  const entry = decisionEntries[0];
+  assert.equal(entry.requestId, 'req-decision');
+  assert.equal(entry.decision, 'approve');
+  assert.equal(entry.deviceId, device.deviceId);
+  assert.equal(entry.outcome, 'allowed-once');
+  
+  carrier.stop();
+});
+
+test('ntfy carrier logs audit entry on deny decision', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-deny', key: KEY });
+  const transport = new FakeTransport({ eventShape: true });
+  const auditLogger = createMockAuditLogger();
+  const carrier = createNtfyCarrier({ transport, registry, auditLogger });
+  
+  carrier.start();
+  
+  carrier.onDecision('req-deny', (deviceId, envelope) => {});
+  
+  const envelope = signEnvelope(KEY, createEnvelope({ requestId: 'req-deny', decision: 'deny' }));
+  transport.publish(topicFor('d', KEY), JSON.stringify(envelope));
+  
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  
+  const decisionEntries = auditLogger.entries.filter((e) => e.decision === 'deny');
+  assert.equal(decisionEntries.length, 1);
+  const entry = decisionEntries[0];
+  assert.equal(entry.decision, 'deny');
+  assert.equal(entry.outcome, 'rejected');
+  
+  carrier.stop();
+});
+
+test('ntfy carrier audit logging is fire-and-forget (never blocks)', async () => {
+  const registry = new DeviceRegistry();
+  const device = registry.register({ deviceId: 'device-async', key: KEY });
+  const transport = new FakeTransport({ eventShape: true });
+  
+  // Audit logger that delays resolution
+  let resolveLog;
+  const auditLogger = {
+    entries: [],
+    log(entry) {
+      this.entries.push(entry);
+      return new Promise((resolve) => { resolveLog = resolve; });
+    },
+  };
+  const carrier = createNtfyCarrier({ transport, registry, auditLogger });
+  
+  carrier.start();
+  carrier.onDecision('req-async', (deviceId, envelope) => {});
+  
+  const envelope = signEnvelope(KEY, createEnvelope({ requestId: 'req-async', decision: 'approve' }));
+  transport.publish(topicFor('d', KEY), JSON.stringify(envelope));
+  
+  await new Promise((resolve) => setTimeout(resolve, 50));
+  
+  // Decision should be processed even though audit log hasn't resolved
+  assert.equal(auditLogger.entries.length, 1);
+  
+  resolveLog();
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  
   carrier.stop();
 });

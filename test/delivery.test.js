@@ -5,6 +5,8 @@ import { InMemoryCarrier, PairedPhone, InMemoryDelivery } from '../src/delivery.
 import { DeviceRegistry } from '../src/pairing.js';
 import { createEnvelope, signEnvelope } from '../src/decision.js';
 import { sealQuestion, openQuestion } from '../src/seal.js';
+import { DecisionRateLimiter } from '../src/rate-limiter.js';
+import { AuditLogger } from '../src/audit-log.js';
 
 const QUESTION = Object.freeze({
   requestId: 'req-a',
@@ -440,4 +442,285 @@ test('a sealing failure fails closed instead of publishing plaintext', async () 
   assert.equal(await delivery.deliver(QUESTION, { timeoutMs: 30 }), 'unavailable');
   assert.equal(published.length, 0, 'nothing may reach the carrier when sealing fails');
   assert.equal(carrier.pendingCount, 0);
+});
+
+// ---------------------------------------------------------------------------
+// T2b: rate limiting integration
+// ---------------------------------------------------------------------------
+test('rateLimiter.checkAndRecord is called for each recipient; rate-limited recipients are skipped', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device1 = registry.pair();
+  const device2 = registry.pair();
+  // Both devices approve
+  new PairedPhone(device1).attach(carrier, { behavior: 'approve' });
+  new PairedPhone(device2).attach(carrier, { behavior: 'approve' });
+
+  // max 2 decisions per minute per device
+  const rateLimiter = new DecisionRateLimiter({ maxPerMinute: 2 });
+  const delivery = new InMemoryDelivery({ carrier, registry, rateLimiter });
+  delivery.arm();
+
+  // First request: both devices get 1 decision recorded, first response wins
+  assert.equal(await delivery.deliver({ ...QUESTION, requestId: 'req-1' }, { timeoutMs: 500 }), 'approve');
+
+  // Second request: both devices get 2nd decision recorded
+  assert.equal(await delivery.deliver({ ...QUESTION, requestId: 'req-2' }, { timeoutMs: 500 }), 'approve');
+
+  // Third request: both devices are now rate-limited (2 decisions each)
+  // Should fail closed immediately without waiting
+  const started = Date.now();
+  const decision = await delivery.deliver({ ...QUESTION, requestId: 'req-3' }, { timeoutMs: 500 });
+  const elapsed = Date.now() - started;
+
+  assert.equal(decision, 'unavailable', 'all recipients rate-limited -> fail closed');
+  assert.ok(elapsed < 200, `must fail closed promptly without waiting for timeout (waited ${elapsed}ms)`);
+});
+
+test('when all recipients are rate-limited after one round, delivery fails closed', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device1 = registry.pair();
+  const device2 = registry.pair();
+  const device3 = registry.pair();
+  // All three devices approve
+  new PairedPhone(device1).attach(carrier, { behavior: 'approve' });
+  new PairedPhone(device2).attach(carrier, { behavior: 'approve' });
+  new PairedPhone(device3).attach(carrier, { behavior: 'approve' });
+
+  // max 1 decision per minute per device
+  const rateLimiter = new DecisionRateLimiter({ maxPerMinute: 1 });
+  const delivery = new InMemoryDelivery({ carrier, registry, rateLimiter });
+  delivery.arm();
+
+  // First request: all 3 get 1 decision recorded, first response wins
+  assert.equal(await delivery.deliver({ ...QUESTION, requestId: 'req-1' }, { timeoutMs: 500 }), 'approve');
+
+  // Second request: all 3 are rate-limited (1 decision each from req-1)
+  // Should fail closed immediately
+  const started = Date.now();
+  const decision = await delivery.deliver({ ...QUESTION, requestId: 'req-2' }, { timeoutMs: 500 });
+  const elapsed = Date.now() - started;
+
+  assert.equal(decision, 'unavailable', 'all recipients rate-limited -> fail closed');
+  assert.ok(elapsed < 200, `must fail closed promptly without waiting for timeout (waited ${elapsed}ms)`);
+});
+
+test('rateLimiter with maxPerMinute <= 0 allows unlimited decisions', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'approve' });
+
+  // maxPerMinute = 0 means unlimited
+  const rateLimiter = new DecisionRateLimiter({ maxPerMinute: 0 });
+  const delivery = new InMemoryDelivery({ carrier, registry, rateLimiter });
+  delivery.arm();
+
+  // Many requests should all succeed
+  for (let i = 0; i < 15; i++) {
+    assert.equal(await delivery.deliver({ ...QUESTION, requestId: `req-${i}` }, { timeoutMs: 500 }), 'approve');
+  }
+});
+
+test('rateLimiter is optional; delivery works without it', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'approve' });
+
+  // No rateLimiter passed
+  const delivery = new InMemoryDelivery({ carrier, registry });
+  delivery.arm();
+
+  assert.equal(await delivery.deliver(QUESTION, { timeoutMs: 500 }), 'approve');
+});
+
+test('InMemoryDelivery constructor validates rateLimiter.checkAndRecord is a function', () => {
+  const carrier = new InMemoryCarrier();
+  const registry = new DeviceRegistry();
+
+  assert.throws(
+    () => new InMemoryDelivery({ carrier, registry, rateLimiter: { checkAndRecord: 'not-a-function' } }),
+    /rateLimiter must expose checkAndRecord\(deviceId\) -> boolean/,
+  );
+
+  // null is explicitly allowed
+  assert.doesNotThrow(() => new InMemoryDelivery({ carrier, registry, rateLimiter: null }));
+
+  // Should not throw with valid rateLimiter
+  const validLimiter = { checkAndRecord: (deviceId) => true };
+  assert.doesNotThrow(() => new InMemoryDelivery({ carrier, registry, rateLimiter: validLimiter }));
+});
+
+// ---------------------------------------------------------------------------
+// T3b: audit log integration
+// ---------------------------------------------------------------------------
+
+/** Creates a mock audit logger that collects entries in an array. */
+function createMockAuditLogger() {
+  const entries = [];
+  return {
+    entries,
+    log(entry) {
+      entries.push(entry);
+      return Promise.resolve();
+    },
+  };
+}
+
+test('InMemoryDelivery logs audit entry on approve decision', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'approve' });
+  
+  const auditLogger = createMockAuditLogger();
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  await delivery.deliver(QUESTION, { timeoutMs: 500 });
+
+  assert.equal(auditLogger.entries.length, 1);
+  const entry = auditLogger.entries[0];
+  assert.equal(entry.requestId, QUESTION.requestId);
+  assert.equal(entry.toolName, QUESTION.toolName);
+  assert.equal(entry.decision, 'approve');
+  assert.equal(entry.deviceId, device.deviceId);
+  assert.equal(entry.deviceName, undefined); // No device name set
+  assert.equal(entry.outcome, 'allowed-once');
+  assert.ok(entry.timestamp);
+});
+
+test('InMemoryDelivery logs audit entry on deny decision', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'deny' });
+  
+  const auditLogger = createMockAuditLogger();
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  await delivery.deliver(QUESTION, { timeoutMs: 500 });
+
+  assert.equal(auditLogger.entries.length, 1);
+  const entry = auditLogger.entries[0];
+  assert.equal(entry.decision, 'deny');
+  assert.equal(entry.outcome, 'rejected');
+});
+
+test('InMemoryDelivery logs audit entry on timeout', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'ignore' });
+  
+  const auditLogger = createMockAuditLogger();
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  await delivery.deliver(QUESTION, { timeoutMs: 30 });
+
+  assert.equal(auditLogger.entries.length, 1);
+  const entry = auditLogger.entries[0];
+  assert.equal(entry.decision, 'timeout');
+  assert.equal(entry.outcome, 'cancelled');
+});
+
+test('InMemoryDelivery logs audit entry on unavailable (no paired devices)', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  
+  const auditLogger = createMockAuditLogger();
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  await delivery.deliver(QUESTION, { timeoutMs: 500 });
+
+  assert.equal(auditLogger.entries.length, 1);
+  const entry = auditLogger.entries[0];
+  assert.equal(entry.decision, 'unavailable');
+  assert.equal(entry.outcome, 'unavailable');
+  assert.equal(entry.deviceId, '');
+});
+
+test('InMemoryDelivery logs audit entry on unavailable (replay)', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'approve' });
+  
+  const auditLogger = createMockAuditLogger();
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  // First delivery - approve
+  await delivery.deliver(QUESTION, { timeoutMs: 500 });
+  assert.equal(auditLogger.entries.length, 1);
+  
+  // Replay - should be unavailable
+  await delivery.deliver(QUESTION, { timeoutMs: 500 });
+  assert.equal(auditLogger.entries.length, 2);
+  const entry = auditLogger.entries[1];
+  assert.equal(entry.decision, 'unavailable');
+  assert.equal(entry.outcome, 'unavailable');
+});
+
+test('InMemoryDelivery logs audit entry with deviceName when set', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.register({ deviceId: 'named-device', key: 'test-key', deviceName: 'iPhone 15' });
+  new PairedPhone(device).attach(carrier, { behavior: 'approve' });
+  
+  const auditLogger = createMockAuditLogger();
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  await delivery.deliver(QUESTION, { timeoutMs: 500 });
+
+  assert.equal(auditLogger.entries.length, 1);
+  const entry = auditLogger.entries[0];
+  assert.equal(entry.deviceName, 'iPhone 15');
+});
+
+test('InMemoryDelivery audit logging is fire-and-forget (never blocks delivery)', async () => {
+  const registry = new DeviceRegistry();
+  const carrier = new InMemoryCarrier();
+  const device = registry.pair();
+  new PairedPhone(device).attach(carrier, { behavior: 'approve' });
+  
+  // Audit logger that delays resolution
+  let resolveLog;
+  const auditLogger = {
+    entries: [],
+    log(entry) {
+      this.entries.push(entry);
+      return new Promise((resolve) => { resolveLog = resolve; });
+    },
+  };
+  const delivery = new InMemoryDelivery({ carrier, registry, auditLogger });
+  delivery.arm();
+
+  const decisionPromise = delivery.deliver(QUESTION, { timeoutMs: 500 });
+  
+  // Delivery should complete even though audit log hasn't resolved
+  const decision = await decisionPromise;
+  assert.equal(decision, 'approve');
+  
+  // Now resolve the audit log
+  resolveLog();
+  await new Promise((r) => setTimeout(r, 10));
+  
+  assert.equal(auditLogger.entries.length, 1);
+});
+
+test('InMemoryDelivery constructor accepts auditLogger option', () => {
+  const carrier = new InMemoryCarrier();
+  const registry = new DeviceRegistry();
+  const auditLogger = createMockAuditLogger();
+
+  assert.doesNotThrow(() => new InMemoryDelivery({ carrier, registry, auditLogger }));
+  assert.doesNotThrow(() => new InMemoryDelivery({ carrier, registry, auditLogger: null }));
+  assert.doesNotThrow(() => new InMemoryDelivery({ carrier, registry }));
 });

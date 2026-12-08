@@ -15,6 +15,10 @@ Thumbs.db
 # Local tooling
 .tools/
 
+# Raw session transcripts and the digest (private prompts, never commit)
+.session-analysis/
+.session-digest.jsonl
+
 # Archify working state and generated sidecars
 .archify/
 *.finalize.json

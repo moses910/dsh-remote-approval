@@ -241,6 +241,8 @@ CONTRACT.md         the approval seam and delivery contract
 - [SPEC.md](./SPEC.md) — problem, seams, implementation and testing decisions, scope.
 - [BUILD-LOG.md](./BUILD-LOG.md) — what was built per slice, review findings, test
   counts.
+- [SESSIONS.md](./SESSIONS.md) — the project's session log: five working sessions, 24
+  subagent sessions, and the bugs behind them, reconstructed from DSH's own traces.
 - [CONTRACT.md](./CONTRACT.md) — the DSH approval seam and the delivery contract.
 - [phone/README.md](./phone/README.md) — phone surface, crypto compatibility, serving
   and pairing details.

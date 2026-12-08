@@ -9,14 +9,19 @@ import { DEFAULT_TIMEOUT_MS } from './constants.js';
 export const ESCALATION_REASON_PREFIX = 'escalate sandbox to ';
 
 /**
- * Default escalation detector. DSH sets `reason` to
- * `escalate sandbox to <mode>: <justification>` for sandbox escalations;
- * anything else (for example plugin-manager approvals) must not reach the phone.
- * The string match is a T1 stand-in for an approval-kind field and is injectable.
+ * Default escalation detector. DSH sets `approvalKind` to
+ * `'sandbox-escalation'` for sandbox escalations (preferred, new field).
+ * For backward compatibility, DSH also sets `reason` to
+ * `escalate sandbox to <mode>: <justification>` for sandbox escalations.
+ * Anything else (for example plugin-manager approvals) must not reach the phone.
+ * The check is injectable via the `isEscalation` option of `createPhoneAnswerer`.
  *
  * @type {import('./types.js').IsEscalation}
  */
 export function defaultIsEscalation(req) {
+  // New preferred field
+  if (req?.approvalKind === 'sandbox-escalation') return true;
+  // Backward compatibility: reason string prefix
   return typeof req?.reason === 'string' && req.reason.startsWith(ESCALATION_REASON_PREFIX);
 }
 

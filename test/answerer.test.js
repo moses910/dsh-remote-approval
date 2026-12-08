@@ -353,3 +353,109 @@ test('scenario 11: a decision from a device revoked mid-flight is rejected', asy
 
   assert.equal(outcome, 'rejected', 'a revoked device decision can never grant');
 });
+
+// ---------------------------------------------------------------------------
+// Scenario 12: defaultIsEscalation - new approvalKind field recognized
+// ---------------------------------------------------------------------------
+test('scenario 12: defaultIsEscalation recognizes approvalKind === sandbox-escalation', async () => {
+  const { carrier, device, delivery } = setupPhone({ behavior: 'approve' });
+  const answerer = createPhoneAnswerer({ delivery, timeoutMs: TIMEOUT_MS });
+  const published = [];
+
+  const off = carrier.subscribe(device.deviceId, (wire) => published.push(wire));
+
+  const outcome = await answerer(
+    Object.freeze({ toolName: 'fs.write', approvalKind: 'sandbox-escalation' }),
+    noNext,
+  );
+  off();
+
+  assert.equal(outcome, 'allowed-once');
+  assert.equal(published.length, 1, 'approvalKind sandbox-escalation must reach the phone');
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 13: defaultIsEscalation - backward compat reason prefix still works
+// ---------------------------------------------------------------------------
+test('scenario 13: defaultIsEscalation still recognizes ESCALATION_REASON_PREFIX', async () => {
+  const { carrier, device, delivery } = setupPhone({ behavior: 'approve' });
+  const answerer = createPhoneAnswerer({ delivery, timeoutMs: TIMEOUT_MS });
+  const published = [];
+
+  const off = carrier.subscribe(device.deviceId, (wire) => published.push(wire));
+
+  const outcome = await answerer(
+    Object.freeze({ toolName: 'fs.write', reason: ESCALATION_REASON }),
+    noNext,
+  );
+  off();
+
+  assert.equal(outcome, 'allowed-once');
+  assert.equal(published.length, 1, 'reason prefix must still reach the phone');
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 14: defaultIsEscalation - non-escalation requests delegate to next()
+// ---------------------------------------------------------------------------
+test('scenario 14: non-escalation requests (no approvalKind, no reason prefix) delegate to next()', async () => {
+  const { carrier, device, delivery } = setupPhone({ behavior: 'approve' });
+  const published = [];
+  const off = carrier.subscribe(device.deviceId, (wire) => published.push(wire));
+
+  const sentinel = 'deferred-to-local-ui';
+  let nextCalls = 0;
+  const answerer = createPhoneAnswerer({ delivery, timeoutMs: TIMEOUT_MS });
+  const outcome = await answerer(
+    Object.freeze({ toolName: 'plugin_manager', reason: 'install bundle in profile' }),
+    async () => {
+      nextCalls += 1;
+      return sentinel;
+    },
+  );
+  off();
+
+  assert.equal(outcome, sentinel);
+  assert.equal(nextCalls, 1);
+  assert.equal(published.length, 0, 'non-escalation must never reach the phone');
+});
+
+// ---------------------------------------------------------------------------
+// Scenario 15: custom isEscalation predicate is respected
+// ---------------------------------------------------------------------------
+test('scenario 15: custom isEscalation predicate overrides default detection', async () => {
+  const { carrier, device, delivery } = setupPhone({ behavior: 'approve' });
+  const published = [];
+  const off = carrier.subscribe(device.deviceId, (wire) => published.push(wire));
+
+  // Custom predicate: only treat 'custom-tool' as escalation
+  const customIsEscalation = (req) => req?.toolName === 'custom-tool';
+  const answerer = createPhoneAnswerer({ delivery, timeoutMs: TIMEOUT_MS, isEscalation: customIsEscalation });
+
+  // Should delegate (not an escalation per custom predicate)
+  let nextCalls = 0;
+  const outcome1 = await answerer(
+    Object.freeze({ toolName: 'fs.write', reason: ESCALATION_REASON }),
+    async () => {
+      nextCalls += 1;
+      return 'delegated';
+    },
+  );
+  assert.equal(outcome1, 'delegated');
+  assert.equal(nextCalls, 1);
+  assert.equal(published.length, 0, 'custom predicate must gate the phone path');
+
+  // Should route to phone (matches custom predicate)
+  nextCalls = 0;
+  const outcome2 = await answerer(
+    Object.freeze({ toolName: 'custom-tool', reason: 'any reason' }),
+    async () => {
+      nextCalls += 1;
+      return 'delegated';
+    },
+  );
+  assert.equal(outcome2, 'allowed-once');
+  assert.equal(nextCalls, 0);
+  assert.equal(published.length, 1, 'custom predicate must allow matching tools');
+});
+
+

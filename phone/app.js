@@ -40,6 +40,8 @@ const el = {
   deviceId: document.getElementById('device-id'),
   key: document.getElementById('pairing-key'),
   payload: document.getElementById('pairing-payload'),
+  deviceName: document.getElementById('device-name'),
+  deviceNameLabel: document.getElementById('device-name-label'),
   forget: document.getElementById('forget'),
   status: document.getElementById('status'),
   liveDot: document.getElementById('live-dot'),
@@ -52,7 +54,7 @@ const el = {
 };
 
 /**
- * @typedef {{ baseUrl: string, deviceId: string, key: string, vapidPublicKey?: string }} Pairing
+ * @typedef {{ baseUrl: string, deviceId: string, key: string, vapidPublicKey?: string, deviceName?: string }} Pairing
  */
 
 /** @type {Pairing | null} */
@@ -188,6 +190,7 @@ function parsePairingPayload(text) {
   if (typeof baseUrl === 'string' && baseUrl.trim()) out.baseUrl = baseUrl.trim();
   if (typeof identity.deviceId === 'string' && identity.deviceId.trim()) out.deviceId = identity.deviceId.trim();
   if (typeof identity.key === 'string' && identity.key.trim()) out.key = identity.key.trim();
+  if (typeof identity.deviceName === 'string' && identity.deviceName.trim()) out.deviceName = identity.deviceName.trim();
   // The host's VAPID public key: what lets this device subscribe to its own push
   // notifications. Optional, so a payload minted before push existed still pairs.
   const vapidPublicKey = parsed.vapidPublicKey ?? parsed.vapid?.publicKey;
@@ -215,6 +218,7 @@ function readForm() {
     deviceId,
     key,
     ...(fromPayload.vapidPublicKey ? { vapidPublicKey: fromPayload.vapidPublicKey } : {}),
+    ...(fromPayload.deviceName ? { deviceName: fromPayload.deviceName } : {}),
   };
 }
 
@@ -225,7 +229,7 @@ function loadPairing() {
     if (!raw) return null;
     const stored = JSON.parse(raw);
     if (!stored || typeof stored !== 'object') return null;
-    const { baseUrl, deviceId, key, vapidPublicKey } = stored;
+    const { baseUrl, deviceId, key, vapidPublicKey, deviceName } = stored;
     if (typeof baseUrl !== 'string' || typeof deviceId !== 'string' || typeof key !== 'string') return null;
     if (!base64LooksValid(key)) return null;
     return {
@@ -233,6 +237,7 @@ function loadPairing() {
       deviceId,
       key,
       ...(typeof vapidPublicKey === 'string' && base64LooksValid(vapidPublicKey) ? { vapidPublicKey } : {}),
+      ...(typeof deviceName === 'string' && deviceName.trim() ? { deviceName: deviceName.trim() } : {}),
     };
   } catch {
     return null;
@@ -242,7 +247,8 @@ function loadPairing() {
 /** @param {Pairing} value */
 function savePairing(value) {
   try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(value));
+    const { baseUrl, deviceId, key, vapidPublicKey, deviceName } = value;
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ baseUrl, deviceId, key, vapidPublicKey, deviceName }));
   } catch {
     // Storage can be unavailable (private mode/quota); pairing still works for
     // this page load, it just will not survive a reload.
@@ -310,7 +316,8 @@ async function connect() {
   source.addEventListener('open', () => {
     if (stream !== source) return;
     setLive(true);
-    setStatus(`Listening as ${p.deviceId}`);
+    const displayName = p.deviceName ? `${p.deviceName} (${p.deviceId})` : p.deviceId;
+    setStatus(`Listening as ${displayName}`);
     // An ntfy stream only carries what is published after it attaches, so a
     // question that arrived while the app was closed (or while the stream was
     // reconnecting) would never be seen. Re-read the last couple of minutes on
@@ -439,7 +446,9 @@ function renderQuestion(question, wire) {
   const meta = document.createElement('div');
   meta.className = 'meta';
   const kindLabel = document.createElement('span');
-  kindLabel.textContent = 'Sandbox escalation';
+  const p = pairing;
+  const deviceDisplay = p?.deviceName ? `${p.deviceName} (${p.deviceId})` : p?.deviceId ?? 'unknown device';
+  kindLabel.textContent = `Sandbox escalation · ${deviceDisplay}`;
   const ageLabel = document.createElement('span');
   ageLabel.textContent = expired ? 'Expired' : 'Needs a decision';
   meta.append(kindLabel, ageLabel);
@@ -609,6 +618,12 @@ function adoptPairing(value) {
   el.deviceId.value = value.deviceId;
   el.key.value = '';
   el.payload.value = '';
+  if (value.deviceName) {
+    el.deviceName.value = value.deviceName;
+    el.deviceNameLabel.hidden = false;
+  } else {
+    el.deviceNameLabel.hidden = true;
+  }
   el.forget.hidden = false;
   void connect().catch((error) => {
     setStatus(`Could not start listening: ${error?.message ?? error}`, 'error');
@@ -759,6 +774,7 @@ el.forget.addEventListener('click', () => {
   el.empty.hidden = false;
   el.forget.hidden = true;
   el.key.value = '';
+  el.deviceNameLabel.hidden = true;
   setStatus('Forget this device: pairing removed. Revoke it on the host too.');
 });
 

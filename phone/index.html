@@ -205,11 +205,14 @@
         <label>Pairing key
           <input id="pairing-key" name="key" type="password" placeholder="base64url secret from the host" required spellcheck="false">
         </label>
+        <label id="device-name-label" hidden>Device name
+          <input id="device-name" name="deviceName" type="text" placeholder="Friendly name for this device" readonly>
+        </label>
         <details>
           <summary>Or paste the host pairing payload</summary>
           <label>Pairing payload (JSON)
             <textarea id="pairing-payload" name="pairingPayload" rows="3" spellcheck="false"
-              placeholder='{"deviceId":"device-1","key":"…","baseUrl":"https://ntfy.sh"}'></textarea>
+              placeholder='{"deviceId":"device-1","key":"…","baseUrl":"https://ntfy.sh","deviceName":"My Phone"}'></textarea>
           </label>
         </details>
         <button type="submit" id="pair">Pair</button>
